@@ -29,13 +29,14 @@ namespace
     {
         Aspect,
         Resolution,
+        Textures,
         AntiAliasing,
         FpsLimit,
         Fullscreen,
         RowCount
     };
     // The first two are the page's own buttons, which the game looks up by name.
-    constexpr std::array<std::u16string_view, RowCount> kRowNames{u"Button16x9", u"Button4x3", u"ButtonAntiAliasing", u"ButtonFpsLimit", u"ButtonFullscreen"};
+    constexpr std::array<std::u16string_view, RowCount> kRowNames{u"Button16x9", u"Button4x3", u"ButtonTextures", u"ButtonAntiAliasing", u"ButtonFpsLimit", u"ButtonFullscreen"};
 
     // Memory of the game's address space for what it only reads.
     struct GuestText
@@ -56,10 +57,13 @@ namespace
             text = "ASPECT RATIO: " + (s.aspect == "auto" ? std::string("AUTO") : s.aspect);
             break;
         case Resolution:
-            text = s.resolution >= 2 ? "RESOLUTION: 2X" : "RESOLUTION: 1X";
+            text = "RESOLUTION: " + std::to_string(s.resolution) + "X";
+            break;
+        case Textures:
+            text = hostTexturePack().empty() ? "UPSCALED TEXTURES: N/A" : s.upscaledTextures ? "UPSCALED TEXTURES: ON" : "UPSCALED TEXTURES: OFF";
             break;
         case AntiAliasing:
-            text = s.antiAliasing ? "ANTI-ALIASING: ON" : "ANTI-ALIASING: OFF";
+            text = s.resolution >= 4 ? "ANTI-ALIASING: N/A" : s.antiAliasing ? "ANTI-ALIASING: ON" : "ANTI-ALIASING: OFF";
             break;
         case FpsLimit:
             text = "FPS LIMIT: " + std::to_string(s.fpsLimit);
@@ -99,7 +103,7 @@ namespace
 
     bool buildDisplayPage(XuiPage &page)
     {
-        constexpr float kWidth = 380.0f, kHeight = 40.0f, kLeft = 129.0f - kWidth * 0.5f, kTop = 72.0f, kSpacing = 42.0f;
+        constexpr float kWidth = 380.0f, kHeight = 40.0f, kLeft = 129.0f - kWidth * 0.5f, kTop = 66.0f, kSpacing = 41.0f;
         for (int row = 0; row < RowCount; ++row)
         {
             const std::u16string text = rowText(row);
@@ -213,13 +217,16 @@ namespace
             setHostAspect(s.aspect == "4:3" ? "16:9" : s.aspect == "16:9" ? "21:9" : s.aspect == "21:9" ? "auto" : "4:3");
             return;
         case Resolution:
-            s.resolution = s.resolution >= 2 ? 1 : 2;
+            s.resolution = s.resolution >= 4 ? 1 : s.resolution * 2;
+            break;
+        case Textures:
+            s.upscaledTextures = !s.upscaledTextures;
             break;
         case AntiAliasing:
             s.antiAliasing = !s.antiAliasing;
             break;
         case FpsLimit:
-            s.fpsLimit = s.fpsLimit > 30 ? 30 : 60;
+            s.fpsLimit = s.fpsLimit < 60 ? 60 : s.fpsLimit < 120 ? 120 : 30;
             break;
         default:
             s.fullscreen = !s.fullscreen;

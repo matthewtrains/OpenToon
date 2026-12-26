@@ -4,14 +4,13 @@
 *.elf
 SL[A-Z][A-Z]_*
 /game/
-/play/
-/mc0/
-/mc1/
-/textures/
 
 # Fetched by tools/port.js
 /PS2Recomp/
 /parallel-gs/
+/PS2Recomp.version
+/parallel-gs.version
+/.update/
 *.part/
 
 # Built
@@ -19,3 +18,5 @@ SL[A-Z][A-Z]_*
 *.dll
 *.log
 imgui.ini
+
+/dist/

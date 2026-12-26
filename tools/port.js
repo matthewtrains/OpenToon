@@ -1,11 +1,12 @@
 // node port.js <disc.iso> <work folder>: makes the PC version of a game from the player's own disc image.
 // node port.js <disc.iso>              : only says which game it is.
 // node port.js <disc.iso> --art <work folder>: takes the launcher's pictures from the disc, to <work folder>/art/<game>/.
+// node port.js <disc.iso> --textures <work folder>: makes the upscaled textures, <work folder>/games/<game>/textures.pack.
 // node port.js --launcher <work folder>: builds the launcher, OpenToon.exe, next to tools/.
 // The result is <work folder>/games/<game>/. Lines for the launcher: "@game <folder>", "@step <n>/<total> <text>",
 // "@progress <0..1>", "@error <text>", "@done <folder>". Everything else is detail for the log.
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), { spawn, spawnSync } = require('child_process');
-const root = path.join(__dirname, '..'), [, , iso, workArg, artWork] = process.argv;
+const root = path.join(__dirname, '..'), version = fs.readFileSync(path.join(root, 'version.txt'), 'utf8').trim(), [, , iso, workArg, artWork] = process.argv;
 const say = (...x) => console.log(...x), slash = p => path.resolve(p).replace(/\\/g, '/');
 class Problem extends Error {}
 
@@ -36,11 +37,11 @@ function findGame(disc) {
 }
 
 // The compiler's environment, as vcvars64.bat sets it up
-function compiler() {
+function compiler(clang = true) {
   const vswhere = path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft Visual Studio/Installer/vswhere.exe');
   const vs = fs.existsSync(vswhere) ? spawnSync(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], { encoding: 'utf8' }).stdout.trim() : '';
   const llvm = path.join(vs, 'VC/Tools/Llvm/x64/bin');
-  if (!vs || !fs.existsSync(path.join(llvm, 'clang-cl.exe'))) throw new Problem('Visual Studio 2022 with "Desktop development with C++" and "C++ Clang tools for Windows" is needed to build the game.');
+  if (!vs || clang && !fs.existsSync(path.join(llvm, 'clang-cl.exe'))) throw new Problem('Visual Studio 2022 with "Desktop development with C++" and "C++ Clang tools for Windows" is needed to build the game.');
   const out = spawnSync('cmd.exe', ['/d', '/s', '/c', `"call "${path.join(vs, 'VC/Auxiliary/Build/vcvars64.bat')}" >nul && set"`], { encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 24, env: { ...process.env, VSCMD_SKIP_SENDTELEMETRY: '1' } }).stdout;
   const env = {}; for (const l of out.split(/\r?\n/)) { const i = l.indexOf('=', 1); if (i > 0) env[l.slice(0, i)] = l.slice(i + 1); }
   return { env, llvm: slash(llvm) };
@@ -66,24 +67,27 @@ const libraries = [ // name, repository, version: as in PS2Recomp's CMakeLists.t
   ['libdwarf', 'https://github.com/davea42/libdwarf-code.git', 'v2.2.0'], ['rabbitizer', 'https://github.com/Decompollaborate/rabbitizer.git', '1.14.3']];
 // What this project builds on, fetched once. patches/ holds the changes to PS2Recomp (tools/make-patch.sh).
 const sources = [{ name: 'PS2Recomp', url: 'https://github.com/ran-j/PS2Recomp.git', commit: 'd21b8ac6cdb50e76e9f5417619cc07d5b4b4dac9', patch: 'ps2recomp.patch' },
-  { name: 'parallel-gs', url: 'https://github.com/Arntzen-Software/parallel-gs.git', commit: 'e687f142dfdbe5ce43539528a45496023f74fa2d', modules: ['Granite', 'Granite:third_party/volk', 'Granite:third_party/khronos/vulkan-headers'] }];
+  { name: 'parallel-gs', url: 'https://github.com/Arntzen-Software/parallel-gs.git', commit: 'e687f142dfdbe5ce43539528a45496023f74fa2d', modules: ['Granite', 'Granite:third_party/volk', 'Granite:third_party/khronos/vulkan-headers'], patch: 'parallel-gs.patch' }];
+// A folder is fetched again when another version is wanted than the one noted next to it. Without a note it is someone's own copy and stays.
+const wanted = (to, key) => { const note = to + '.version'; if (!fs.existsSync(to)) return true; if (!fs.existsSync(note) || fs.readFileSync(note, 'utf8') === key) return false; fs.rmSync(to, { recursive: true, force: true }); return true; };
+const arrived = (from, to, key) => { fs.writeFileSync(to + '.version', key); fs.renameSync(from, to); };
 async function getSource(name) {
-  const { url, commit, patch, modules = [] } = sources.find(s => s.name === name), to = path.join(root, name), part = to + '.part'; if (fs.existsSync(to)) return;
-  const git = (folder, ...a) => run('git', ['-c', 'advice.detachedHead=false', '-c', 'core.longpaths=true', '-C', folder, ...a], { failure: `${name} could not be downloaded.` });
+  const { url, commit, patch, modules = [] } = sources.find(s => s.name === name), to = path.join(root, name), part = to + '.part', key = commit + ' ' + crypto.createHash('sha1').update(fs.readFileSync(path.join(root, 'patches', patch))).digest('hex'); if (!wanted(to, key)) return;
+  const git = (folder, ...a) => run('git', ['-c', 'advice.detachedHead=false', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', '-C', folder, ...a], { failure: `${name} could not be downloaded.` });
   fs.rmSync(part, { recursive: true, force: true }); await git(root, 'clone', '--quiet', url, part); await git(part, 'checkout', '--quiet', commit);
   for (const m of modules) { const [module, inner] = m.split(':'); await git(inner ? path.join(part, module) : part, 'submodule', 'update', '--init', '--quiet', inner || module); }
-  if (patch) await git(part, 'apply', '--whitespace=nowarn', path.join(root, 'patches', patch)); fs.renameSync(part, to);
+  await git(part, 'apply', '--whitespace=nowarn', path.join(root, 'patches', patch)); arrived(part, to, key);
 }
 
 async function getLibrary([name, url, tag], deps) {
-  const to = path.join(deps, name); if (fs.existsSync(to)) return;
+  const to = path.join(deps, name); if (!wanted(to, tag)) return;
   fs.rmSync(to + '.part', { recursive: true, force: true });
-  await run('git', ['-c', 'advice.detachedHead=false', '-c', 'core.longpaths=true', 'clone', '--quiet', '--depth', '1', '--branch', tag, url, to + '.part'], { failure: `The library ${name} could not be downloaded.` }); fs.renameSync(to + '.part', to);
+  await run('git', ['-c', 'advice.detachedHead=false', '-c', 'core.longpaths=true', 'clone', '--quiet', '--depth', '1', '--branch', tag, url, to + '.part'], { failure: `The library ${name} could not be downloaded.` }); arrived(to + '.part', to, tag);
 }
 
 async function buildLauncher(work) {
   const deps = path.join(work, 'libraries'), build = path.join(work, 'build', 'launcher'), used = libraries.slice(0, 3); fs.mkdirSync(deps, { recursive: true });
-  const tool = { env: compiler().env }; await getSource('PS2Recomp'); for (const l of used) await getLibrary(l, deps);
+  const tool = { env: compiler(false).env }; await getSource('PS2Recomp'); for (const l of used) await getLibrary(l, deps);
   await run('cmake', ['-S', path.join(root, 'launcher'), '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-Wno-dev', ...used.map(([n]) => `-DFETCHCONTENT_SOURCE_DIR_${n.toUpperCase()}=${slash(path.join(deps, n))}`)], { ...tool, failure: 'The launcher could not be set up.' });
   await run('cmake', ['--build', build], { ...tool, failure: 'The launcher could not be built.' }); fs.copyFileSync(path.join(build, 'OpenToon.exe'), path.join(root, 'OpenToon.exe')); say('@done', root);
 }
@@ -141,8 +145,24 @@ async function port(game, disc, work) {
   const bin = path.join(objects, 'ThirdParty/ffmpeg-prefix/src/ffmpeg_external/bin');
   fs.copyFileSync(path.join(objects, 'ps2xRuntime/ps2EntryRunner.exe'), path.join(out, 'game.exe'));
   for (const f of fs.readdirSync(bin)) if (/^(avcodec|avformat|avutil|swresample|swscale|libwebp|libwebpmux|libsharpyuv|jxl|jxl_threads|jxl_cms|brotli\w+|zlib1)(-\d+)?\.dll$/.test(f)) fs.copyFileSync(path.join(bin, f), path.join(out, f));
-  fs.writeFileSync(path.join(out, 'game.json'), JSON.stringify({ title: game.title, executable: disc.executable, disc: path.resolve(iso) }, null, 2) + '\n');
+  fs.writeFileSync(path.join(out, 'game.json'), JSON.stringify({ title: game.title, executable: disc.executable, disc: path.resolve(iso), version }, null, 2) + '\n');
   say('@done', out);
+}
+
+const upscaler = { url: 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip', // BSD licence
+  files: { 'realesrgan-ncnn-vulkan.exe': '07e49f7cbb4ede01ae4dd4c399d3a7e5846e3d2085c3128eff881e55cb7b1a0c', 'models/realesr-animevideov3-x4.bin': '548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d', 'models/realesr-animevideov3-x4.param': '850a248e7c14c27e5bd8cf7265113a9441036a7db63963bb8aa5169d788a435e' } };
+async function makeTextures(game, work) {
+  const tool = path.join(work, 'upscaler', 'realesrgan'), out = path.join(work, 'games', game.folder), temp = path.join(work, 'build', game.folder, 'textures');
+  const right = folder => Object.entries(upscaler.files).every(([f, sum]) => fs.existsSync(path.join(folder, f)) && crypto.createHash('sha256').update(fs.readFileSync(path.join(folder, f))).digest('hex') === sum);
+  if (!right(tool)) {
+    say('@step 2/3 Getting the upscaler'); const part = tool + '.part', zip = part + '.zip'; fs.rmSync(part, { recursive: true, force: true }); fs.mkdirSync(part, { recursive: true });
+    const r = await fetch(upscaler.url).catch(() => null); if (!r || !r.ok) throw new Problem('The upscaler, Real-ESRGAN, could not be downloaded.'); fs.writeFileSync(zip, Buffer.from(await r.arrayBuffer()));
+    await run(path.join(process.env.SystemRoot || 'C:/Windows', 'System32/tar.exe'), ['-xf', zip, '-C', part], { failure: 'The upscaler could not be unpacked.' }); fs.unlinkSync(zip);
+    if (!right(part)) throw new Problem('The upscaler that was downloaded is not the expected version.'); fs.rmSync(tool, { recursive: true, force: true }); fs.renameSync(part, tool);
+  }
+  say('@step 3/3 Upscaling the textures'); say('@progress 0'); fs.mkdirSync(out, { recursive: true });
+  await run(process.execPath, [path.join(__dirname, 'upscale.js'), iso, path.join(out, 'textures.pack'), temp, tool], { failure: 'The upscaled textures could not be made.' });
+  fs.rmSync(temp, { recursive: true, force: true }); say('@done', out);
 }
 
 process.on('SIGTERM', () => { if (child) child.kill(); process.exit(1); });
@@ -150,9 +170,10 @@ process.on('SIGTERM', () => { if (child) child.kill(); process.exit(1); });
   try {
     if (!iso) throw new Problem('Usage: node port.js <disc.iso> <work folder>');
     if (iso === '--launcher' && workArg) return await buildLauncher(path.resolve(workArg));
-    if (workArg && workArg !== '--art') say('@step 1/7 Checking the disc and the compiler'); const disc = readDisc(iso), game = findGame(disc); say('@game', game.folder);
+    if (workArg && workArg !== '--art') say(workArg === '--textures' ? '@step 1/3 Checking the disc' : '@step 1/7 Checking the disc and the compiler'); const disc = readDisc(iso), game = findGame(disc); say('@game', game.folder);
     if (workArg === '--art') { const work = path.resolve(artWork); require('./art.js').makeArt(iso, path.join(root, 'games', game.folder), path.join(work, 'art', game.folder), ffmpegProgram(work)); return; }
     if (game.status !== 'playable') throw new Problem(`${game.title} is recognized, but there is no PC version of it yet.`);
+    if (workArg === '--textures') return await makeTextures(game, path.resolve(artWork));
     if (workArg) await port(game, disc, path.resolve(workArg));
   } catch (e) { say('@error', e instanceof Problem ? e.message : e.stack); process.exitCode = 1; }
 })();

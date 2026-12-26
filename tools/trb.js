@@ -28,35 +28,42 @@ function sections(b) {
 }
 const text = (b, o) => b.toString('latin1', o, b.indexOf(0, o));
 
-// -> [{ name, width, height, rgba }], top row first, alpha 0..255
+// Colours come as 32, 24 or 16 bits; 128 is opaque on the PS2
+function colours(b, count) {
+  const bytes = b.length / count, out = Buffer.alloc(count * 4); if (![2, 3, 4].includes(bytes)) return null;
+  for (let i = 0; i < count; i++) {
+    if (bytes === 2) { const v = b.readUInt16LE(i * 2), up = c => (c & 31) * 255 / 31 + 0.5 | 0; out[i * 4] = up(v); out[i * 4 + 1] = up(v >> 5); out[i * 4 + 2] = up(v >> 10); out[i * 4 + 3] = v >> 15 ? 255 : 0; }
+    else { for (let c = 0; c < 3; c++) out[i * 4 + c] = b[i * bytes + c]; out[i * 4 + 3] = bytes === 3 ? 255 : Math.min(255, b[i * 4 + 3] * 2); }
+  }
+  return out;
+}
+
+// -> [{ name, type, width, height, rgba, data, palette }], top row first, alpha 0..255. data and palette are as the game
+// uploads them. Types: 0 32-bit, 1 24-bit, 3 256 colours, 4 16 colours, 7 an index for each block of 2x2 pixels.
 function textures(b) {
   const parts = sections(b), found = [];
-  const add = (name, width, height, data, type) => {
-    const count = width * height, rgba = Buffer.alloc(count * 4);
-    if (type === 7) { // one index per 2x2 block, then the blocks' colours
-      const cells = count / 4, codes = data.subarray(cells), bytes = codes.length % 4096 && codes.length % 3 === 0 ? 3 : 4;
-      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-        const from = (data[(y >> 1) * (width / 2) + (x >> 1)] * 4 + (y & 1) * 2 + (x & 1)) * bytes, to = (y * width + x) * 4;
-        rgba[to] = codes[from]; rgba[to + 1] = codes[from + 1]; rgba[to + 2] = codes[from + 2]; rgba[to + 3] = bytes === 4 ? codes[from + 3] : 128;
-      }
-    } else if (data.length === count * 4) data.copy(rgba);
-    else {
-      const wide = data.length >= count + 1024, pixels = wide ? count : count / 2, palette = data.subarray(pixels);
-      if (palette.length < (wide ? 1024 : 64)) return;
-      for (let i = 0; i < count; i++) {
-        let c = wide ? data[i] : data[i >> 1] >> (i & 1) * 4 & 15;
-        palette.copy(rgba, i * 4, c * 4, c * 4 + 4);
+  const add = (name, width, height, type, all, entries) => {
+    const count = width * height; if (!count || !/^[\w .+-]+$/.test(name) || width > 1024 || height > 1024 || all.length > count * 4 + 1024) return;
+    const indices = { 3: count, 4: count / 2, 7: count / 4 }[type] || 0, data = indices ? all.subarray(0, indices) : all, palette = all.subarray(indices);
+    const table = colours(palette, !indices ? count : type === 7 ? entries * 4 : entries); if (!table) return;
+    let rgba = table; if (indices) {
+      rgba = Buffer.alloc(count * 4);
+      for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++, i++) {
+        const c = type === 3 ? data[i] : type === 4 ? data[i >> 1] >> (i & 1) * 4 & 15 : data[(y >> 1) * (width / 2) + (x >> 1)] * 4 + (y & 1) * 2 + (x & 1);
+        table.copy(rgba, i * 4, c * 4, c * 4 + 4);
       }
     }
-    for (let i = 3; i < rgba.length; i += 4) rgba[i] = Math.min(255, rgba[i] * 2); // 128 is opaque on the PS2
-    found.push({ name: name.toLowerCase(), width, height, rgba });
+    found.push({ name: name.toLowerCase(), type, width, height, rgba, data, palette: indices ? palette : null });
   };
-  for (let i = 0; i + 1 < parts.length; i++) { // Globs of Doom, Toybots: a 528-byte header, then the picture
-    const head = parts[i].data; if (parts[i].size !== 0x210 || !(parts[i + 1].flags & 0x800000)) continue;
-    add(text(head, 0x1f8), head.readUInt32LE(12), head.readUInt32LE(16), parts[i + 1].data, head.readUInt32LE(8));
+  for (let i = 0; i + 1 < parts.length; i++) { // Globs of Doom, Toybots: a header of about 528 bytes that ends with the name, then the picture
+    const head = parts[i].data; if (parts[i].size < 0x200 || parts[i].size > 0x240 || head.length !== parts[i].size || !(parts[i + 1].flags & 0x800000)) continue;
+    add(text(head, 0x1f8), head.readUInt32LE(12), head.readUInt32LE(16), head.readUInt32LE(8), parts[i + 1].data, head.readUInt32LE(32));
   }
-  const all = parts.all; if (parts.length === 1 && all.readUInt32LE(4) === 16) // Volcano Island: a list of pictures
-    for (let i = 0, n = all.readUInt32LE(0); i < n; i++) { const e = 16 + i * 44, at = k => all.readUInt32LE(e + k); const cells = at(0) === 0x10f, data = all.subarray(at(20), at(20) + at(24)); add(text(all, at(4)), at(8), at(12), cells ? Buffer.concat([data, all.subarray(at(28), at(28) + at(32) * at(36))]) : data, cells ? 7 : 0); }
+  const all = parts.all; if (parts.length === 1 && all.length > 16 && all.readUInt32LE(4) === 16) // Volcano Island: a list of pictures
+    for (let i = 0, n = all.readUInt32LE(0); i < n && 60 + i * 44 <= all.length; i++) {
+      const at = k => all.readUInt32LE(16 + i * 44 + k), data = all.subarray(at(20), at(20) + at(24)), cells = at(0) === 0x10f;
+      add(text(all, at(4)), at(8), at(12), cells ? 7 : 0, cells ? Buffer.concat([data, all.subarray(at(28), at(28) + at(32) * at(36))]) : data, at(32));
+    }
   return found;
 }
 

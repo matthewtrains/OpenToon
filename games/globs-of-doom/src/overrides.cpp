@@ -152,6 +152,22 @@ namespace
         g_startSubtitles(rdram, ctx, runtime);
     }
 
+    // The material loader (0x120000) marks a texture layer as reflective when its mode on the disc is 4. The disc says
+    // so for Madame Gorgeous's weapon too, although its texture is a painted skin and not a reflection: the gun came
+    // out as grey streaks. Leave that one with its own texture coordinates. S5 holds the material's name in the loader.
+    PS2Runtime::RecompiledFunction g_setReflective;
+    void setReflective(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t name = getRegU32(ctx, 21) & PS2_RAM_MASK;
+        if (getRegU32(ctx, 31) == 0x00120544u && std::strncmp(reinterpret_cast<const char *>(rdram + name), "bgweapon", 9) == 0)
+        {
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        ctx->pc = 0x00137b60u;
+        g_setReflective(rdram, ctx, runtime);
+    }
+
     void applyGlobsOfDoom(PS2Runtime &runtime)
     {
         setHostWindowTitle("SpongeBob SquarePants Featuring Nicktoons: Globs of Doom");
@@ -166,6 +182,8 @@ namespace
         runtime.replaceFunction(0x00286080u, pixelAspect);
         g_setWidescreen = runtime.lookupFunction(0x00131a30u);
         runtime.replaceFunction(0x00131a30u, setWidescreen);
+        g_setReflective = runtime.lookupFunction(0x00137b60u);
+        runtime.replaceFunction(0x00137b60u, setReflective);
         installSettingsMenu(runtime);
 
         if (std::getenv("PS2X_SUBTITLES") != nullptr)

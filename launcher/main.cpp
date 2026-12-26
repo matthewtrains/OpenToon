@@ -38,6 +38,8 @@ namespace
         bool playable = false;
         fs::path disc;
         std::string executable;
+        std::string version; // of this program when it built the game
+        bool textures = false; // the upscaled ones have been made
         HostSettings settings;
         fs::file_time_type settingsTime{};
         std::unique_ptr<Process> process = std::make_unique<Process>();
@@ -101,6 +103,9 @@ namespace
             for (m_root = programFolder(); !fs::exists(m_root / "tools" / "port.js") && m_root != m_root.parent_path();)
                 m_root = m_root.parent_path();
             m_work = homeFolder() / kName;
+            m_version = readText(m_root / "version.txt");
+            m_version.erase(std::find_if(m_version.begin(), m_version.end(), [](char c) { return c <= ' '; }), m_version.end());
+            m_updater.start({L"node.exe", (m_root / "tools" / "update.js").wstring(), L"--check"}, m_root);
             std::error_code error;
             for (const auto &entry : fs::directory_iterator(m_root / "games", error))
             {
@@ -132,6 +137,12 @@ namespace
 
         void build()
         {
+            runBuilder({});
+        }
+
+        // port.js with the chosen game's disc; its lines are read in update()
+        void runBuilder(const std::vector<std::wstring> &options)
+        {
             Game &game = m_games[m_selected];
             if (m_builder.running() || game.disc.empty())
                 return;
@@ -142,8 +153,17 @@ namespace
             m_building = m_selected;
             std::error_code error;
             fs::create_directories(m_work, error);
-            if (!m_builder.start({L"node.exe", (m_root / "tools" / "port.js").wstring(), game.disc.wstring(), m_work.wstring()}, m_root))
-                failed("Node.js is needed to build the game, and it was not found.");
+            std::vector<std::wstring> command{L"node.exe", (m_root / "tools" / "port.js").wstring(), game.disc.wstring()};
+            command.insert(command.end(), options.begin(), options.end());
+            command.push_back(m_work.wstring());
+            if (!m_builder.start(command, m_root))
+                failed("Node.js is needed for this, and it was not found.");
+        }
+
+        // Takes the game's textures from the disc and enlarges them, once
+        void makeTextures()
+        {
+            runBuilder({L"--textures"});
         }
 
         void play()
@@ -162,6 +182,7 @@ namespace
         {
             identifyDiscs();
             fetchArt();
+            followUpdate();
             for (const std::string &line : m_builder.takeLines())
                 buildLine(line);
             if (m_building >= 0 && !m_builder.running())
@@ -204,7 +225,8 @@ namespace
             ImGui::SameLine(0.0f, 0.0f);
             ImGui::TextColored(kOrange, "Toon");
             ImGui::PopFont();
-            ImGui::Dummy({0.0f, 4.0f * scale});
+            drawVersion(scale);
+            ImGui::Dummy({0.0f, 2.0f * scale});
             for (int i = 0; i < static_cast<int>(m_games.size()); ++i)
                 drawCard(i, scale);
             ImGui::EndChild();
@@ -220,6 +242,7 @@ namespace
             ImGui::End();
         }
 
+        bool finished() const { return m_finished; } // the new version has been started
         void setHeavyFont(ImFont *font) { m_heavy = font; }
         void select(int index) { m_selected = std::clamp(index, 0, std::max(0, static_cast<int>(m_games.size()) - 1)); }
         void openSettings() { m_showSettings = true; }
@@ -229,6 +252,52 @@ namespace
         bool built(const Game &game) const { return !game.executable.empty(); }
 
         static constexpr float kSide = 300.0f;
+
+        void followUpdate()
+        {
+            for (const std::string &line : m_updater.takeLines())
+            {
+                if (line.starts_with("@update "))
+                    m_newVersion = line.substr(8);
+                else if (line.starts_with("@progress "))
+                    m_updateProgress = std::strtof(line.c_str() + 10, nullptr);
+                else if (line.starts_with("@error ") && m_updating)
+                    m_message = line.substr(7);
+                else if (line.starts_with("@updated "))
+                {
+                    openFile(m_root / "OpenToon.exe");
+                    m_finished = true;
+                }
+            }
+            m_updating = m_updating && m_updater.running();
+        }
+
+        // The version below the name, or the way to a newer one
+        void drawVersion(float scale)
+        {
+            const float width = ImGui::GetContentRegionAvail().x;
+            if (m_updating)
+                ImGui::ProgressBar(m_updateProgress, {width, 34.0f * scale}, "Updating");
+            else if (!m_newVersion.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Button, kOrange);
+                ImGui::BeginDisabled(m_builder.running());
+                if (ImGui::Button(("Update to version " + m_newVersion).c_str(), {width, 34.0f * scale}))
+                {
+                    m_message.clear();
+                    m_updateProgress = 0.0f;
+                    m_updating = m_updater.start({L"node.exe", (m_root / "tools" / "update.js").wstring(), L"--install"}, m_root);
+                }
+                ImGui::EndDisabled();
+                ImGui::PopStyleColor();
+            }
+            else
+            {
+                ImGui::PushFont(nullptr, 14.0f * scale);
+                ImGui::TextColored(kGrey, "Version %s", m_version.c_str());
+                ImGui::PopFont();
+            }
+        }
 
         void loadArt(Game &game)
         {
@@ -304,6 +373,8 @@ namespace
             std::error_code error;
             const fs::path folder = installed(game);
             const std::string json = readText(folder / "game.json");
+            game.version = jsonText(json, "version");
+            game.textures = fs::exists(folder / "textures.pack", error);
             game.executable = fs::exists(folder / "game.exe", error) ? jsonText(json, "executable") : "";
             if (game.disc.empty() && !json.empty())
                 game.disc = widen(jsonText(json, "disc"));
@@ -477,7 +548,7 @@ namespace
             }
             else if (m_showSettings && built(game) && !building)
             {
-                const float height = 232.0f * scale;
+                const float height = 300.0f * scale;
                 ImGui::SetCursorPos({pad, buttons - height - 16.0f * scale});
                 beginPanel("settings", {size.x - pad * 2.0f, height}, scale);
                 drawSettings(game, scale);
@@ -511,7 +582,7 @@ namespace
                 if (ImGui::Button("Stop", {95.0f * scale, big}))
                 {
                     m_builder.stop();
-                    failed("Stopped. The next build continues where this one ended.");
+                    failed("Stopped. It continues from here the next time.");
                 }
             }
             else if (!game.playable)
@@ -525,7 +596,7 @@ namespace
                     m_showSettings = !m_showSettings, m_message.clear();
                 ImGui::SameLine();
                 ImGui::BeginDisabled(game.process->running() || m_builder.running());
-                if (ImGui::Button("Build again", {130.0f * scale, big}))
+                if (ImGui::Button(game.version == m_version ? "Build again" : "Update game", {130.0f * scale, big}))
                     build();
                 ImGui::EndDisabled();
             }
@@ -604,14 +675,14 @@ namespace
                 changed |= picked >= 0;
                 return picked;
             };
-            if (const int i = choice("Resolution", {"640 x 448 (PlayStation 2)", "1280 x 896"}, set.resolution - 1); i >= 0)
-                set.resolution = i + 1;
+            if (const int i = choice("Resolution", {"640 x 448 (PlayStation 2)", "1280 x 896", "2560 x 1792 (4K class)"}, set.resolution >= 4 ? 2 : set.resolution - 1); i >= 0)
+                set.resolution = 1 << i;
             constexpr const char *kAspects[] = {"4:3", "16:9", "21:9", "auto"};
             const auto aspect = std::find(std::begin(kAspects), std::end(kAspects), set.aspect);
             if (const int i = choice("Aspect ratio", {"4:3 (PlayStation 2)", "16:9", "21:9", "Same as the window"}, aspect == std::end(kAspects) ? -1 : static_cast<int>(aspect - kAspects)); i >= 0)
                 set.aspect = kAspects[i];
-            if (const int i = choice("FPS limit", {"60", "30"}, set.fpsLimit == 30 ? 1 : 0); i >= 0)
-                set.fpsLimit = i ? 30 : 60;
+            if (const int i = choice("FPS limit", {"30", "60 (PlayStation 2)", "120"}, set.fpsLimit == 30 ? 0 : set.fpsLimit == 60 ? 1 : set.fpsLimit == 120 ? 2 : -1); i >= 0)
+                set.fpsLimit = i == 0 ? 30 : i * 60;
             constexpr int kWindows[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
             int window = -1;
             for (int i = 0; i < static_cast<int>(std::size(kWindows)); ++i)
@@ -634,6 +705,25 @@ namespace
             ImGui::SameLine(0.0f, 24.0f * scale);
             changed |= ImGui::Checkbox("Anti-aliasing", &set.antiAliasing);
             ImGui::EndGroup();
+            place("Textures");
+            if (game.textures)
+                changed |= ImGui::Checkbox("Upscaled textures", &set.upscaledTextures);
+            else
+            {
+                ImGui::BeginDisabled(m_builder.running() || game.disc.empty() || game.process->running());
+                if (ImGui::Button("Make upscaled textures", {width, 0.0f}))
+                    makeTextures();
+                ImGui::EndDisabled();
+            }
+            ImGui::EndGroup();
+            if (!game.textures)
+            {
+                place("");
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+                ImGui::TextColored(kGrey, "From your disc, once. Needs 2.5 GB of space while it works, 0.9 GB after.");
+                ImGui::PopTextWrapPos();
+                ImGui::EndGroup();
+            }
             if (changed)
             {
                 saveHostSettings(installed(game) / "settings.ini", set);
@@ -670,6 +760,12 @@ namespace
         Process m_artist;
         Process m_identifier;
         Process m_builder;
+        Process m_updater;
+        std::string m_version;
+        std::string m_newVersion;
+        float m_updateProgress = 0.0f;
+        bool m_updating = false;
+        bool m_finished = false;
     };
 
     ImFont *style(float scale) // returns the heavy font
@@ -747,7 +843,7 @@ int main(int argc, char **argv)
         if (settingsOpen)
             launcher.openSettings();
         launcher.select(chosen);
-        while (!WindowShouldClose())
+        while (!WindowShouldClose() && !launcher.finished())
         {
             if (IsFileDropped())
             {

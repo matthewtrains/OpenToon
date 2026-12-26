@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# make-patch.sh: writes the changes made in PS2Recomp/ to patches/ps2recomp.patch, without touching its index
-cd "$(dirname "$0")/.."; I="$(mktemp)"; cp PS2Recomp/.git/index "$I"; export GIT_INDEX_FILE="$I"
-git -C PS2Recomp add -A 2>/dev/null; git -C PS2Recomp diff --cached --binary HEAD > patches/ps2recomp.patch; rm -f "$I"
-grep -c '^diff ' patches/ps2recomp.patch
+# make-patch.sh: writes the changes made in PS2Recomp/ and parallel-gs/ to patches/, without touching their indexes
+cd "$(dirname "$0")/.."
+for pair in PS2Recomp:ps2recomp parallel-gs:parallel-gs; do
+  R="${pair%%:*}" P="patches/${pair##*:}.patch" I="$(mktemp)"; cp "$R/.git/index" "$I"
+  GIT_INDEX_FILE="$I" git -C "$R" add -A 2>/dev/null; GIT_INDEX_FILE="$I" git -C "$R" diff --cached --binary HEAD > "$P"; rm -f "$I"; echo "$P: $(grep -c '^diff ' "$P") files"
+done

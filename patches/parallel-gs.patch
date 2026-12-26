@@ -1,0 +1,1148 @@
+diff --git a/gs/CMakeLists.txt b/gs/CMakeLists.txt
+index 798e416..21202ac 100644
+--- a/gs/CMakeLists.txt
++++ b/gs/CMakeLists.txt
+@@ -11,6 +11,7 @@ add_library(parallel-gs STATIC
+         gs_util.cpp gs_util.hpp
+         shaders/slangmosh_iface.hpp shaders/slangmosh.hpp
+         page_tracker.cpp page_tracker.hpp
++        texture_replacer.cpp texture_replacer.hpp
+         gs_renderer.cpp gs_renderer.hpp)
+ target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
+ target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index ea00016..235829e 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -12,6 +12,9 @@
+ 
+ namespace ParallelGS
+ {
++// Set in TexInfo::flags next to the flags in data_structures.h, not used by the shaders.
++static constexpr int TexInfoReplaced = 0x100;
++
+ GSInterface::GSInterface()
+ 	: tracker(*this), renderer(tracker)
+ {
+@@ -62,6 +65,17 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
+ 	return true;
+ }
+ 
++bool GSInterface::set_texture_pack(const std::string &path, uint32_t skipped_levels)
++{
++	// The pack stays open, and keeps following the uploads, so that it can be turned on again at any time.
++	if (!path.empty() && !replacer.open(path))
++		return false;
++	replace_textures = !path.empty();
++	replacer.set_skipped_levels(skipped_levels);
++	mark_texture_state_dirty();
++	return true;
++}
++
+ void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
+                                           bool ordered_grid, bool super_sampled_textures_)
+ {
+@@ -602,6 +616,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 		flush_pending_transfer(true);
+ 	}
+ 
++	if (replacer.is_open())
++		replacer.load_palette(uint32_t(desc.CBP), csa, psm == PSMT8 || psm == PSMT8H, desc.CSM == TEX0Bits::CSM_LAYOUT_RECT);
++
+ 	PageRectCLUT page = {};
+ 	uint32_t palette_width, palette_height;
+ 
+@@ -1592,6 +1609,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 
+ 	update_texture_page_rects();
+ 
++	if (replacer.is_open())
++		unpacking_picture = desc.rect.levels == 2 && psm == PSMT8 ? replacer.packed_picture_at(uint32_t(desc.miptbp1_3.desc.TBP1)) : 0;
++
+ 	// Be quite conservative when we decide to attempt super sampled textures.
+ 	// This is mostly only useful in:
+ 	// - Correctly resolving per-pixel effects which use some form of pixel testing.
+@@ -1790,8 +1810,27 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
+ 		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
+ 
++		// Texture coordinates are divided by the size of the original, so a larger image just fits.
++		bool replaced = false;
++		if (replace_textures && desc.samples == 1 && desc.rect.levels == 1 && !render_pass.is_potential_feedback &&
++		    !desc.clamp.desc.has_region_repeat())
++		{
++			auto larger = replacer.find(renderer.get_device(), {
++					uint32_t(ctx.tex0.desc.TBP0), uint32_t(width), uint32_t(height), psm, uint32_t(ctx.tex0.desc.CSA) });
++			if (larger)
++			{
++				info.view = &larger->get_view();
++				info.info.sizes = vec4(float(width), float(height), 1.0f / float(width), 1.0f / float(height));
++				info.info.bias = vec2(0.0f);
++				render_pass.held_images.push_back(std::move(larger));
++				replaced = true;
++			}
++		}
++
+ 		info.info.arrayed = int(desc.samples > 1);
+ 		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
++		if (replaced)
++			info.info.flags |= TexInfoReplaced;
+ 		if (info.info.arrayed)
+ 			render_pass.tex_infos_has_super_samples = true;
+ 
+@@ -1811,6 +1850,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	return texture_index;
+ }
+ 
++static bool triangle_uses_single_texel(const VertexAttribute *attr, const PRIMBits &prim)
++{
++	if (prim.FST)
++		return attr[0].uv.x == attr[1].uv.x && attr[0].uv.x == attr[2].uv.x &&
++		       attr[0].uv.y == attr[1].uv.y && attr[0].uv.y == attr[2].uv.y;
++	else
++		return attr[0].st.x == attr[1].st.x && attr[0].st.x == attr[2].st.x &&
++		       attr[0].st.y == attr[1].st.y && attr[0].st.y == attr[2].st.y &&
++		       attr[0].q == attr[1].q && attr[0].q == attr[2].q;
++}
++
++// Triangle setup considers a triangle flat, and snaps its texture coordinates to whole pixels,
++// if Z and Q are the same in every vertex. The smallest step in Q which survives its rounding is enough
++// to avoid that, and moves the texture by a few hundredths of a texel at the very most.
++static void shade_flat_triangle_per_sample(const VertexPosition *pos, VertexAttribute *attr,
++                                           PrimitiveAttribute &prim, const vec2 &size)
++{
++	if (pos[0].z != pos[1].z || pos[0].z != pos[2].z)
++		return;
++
++	// Q is only looked at with this bit.
++	if ((prim.state & (1u << STATE_BIT_PERSPECTIVE)) == 0)
++	{
++		for (uint32_t i = 0; i < 3; i++)
++		{
++			attr[i].st = vec2(float(attr[i].uv.x), float(attr[i].uv.y)) / (float(1 << PGS_SUBPIXEL_BITS) * size);
++			attr[i].q = 1.0f;
++		}
++		prim.state |= 1u << STATE_BIT_PERSPECTIVE;
++	}
++
++	if (attr[0].q != attr[1].q || attr[0].q != attr[2].q || attr[0].q == 0.0f)
++		return;
++
++	uint32_t q;
++	memcpy(&q, &attr[2].q, sizeof(q));
++	q += 0x100;
++	memcpy(&attr[2].q, &q, sizeof(q));
++}
++
+ void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
+ {
+ 	if (!get_and_clear_dirty_flag(STATE_DIRTY_PRIM_TEMPLATE_BIT))
+@@ -2815,17 +2894,46 @@ void GSInterface::drawing_kick_append()
+ 		auto fb_rect = compute_fb_rect();
+ 		fb_rect.write_mask &= fb_instance.color_write_mask;
+ 		tracker.mark_fb_write(fb_rect);
++		if (replacer.is_open() && fb_rect.write_mask)
++			replacer.clear(fb_rect);
+ 
+ 		if (fb_instance.z_sensitive)
+ 		{
+ 			auto z_rect = compute_z_rect();
+ 			if (fb_instance.z_write)
++			{
+ 				tracker.mark_fb_write(z_rect);
++				if (replacer.is_open())
++					replacer.clear(z_rect);
++			}
+ 			else
+ 				tracker.mark_fb_read(z_rect);
+ 		}
+ 	}
+ 
++	if (unpacking_picture && prim.desc.TME)
++		replacer.unpacked(compute_fb_rect(), uint32_t(fb_instance.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE, unpacking_picture);
++
++	// Flat 2D shapes are normally drawn at the original resolution.
++	// With a larger texture, that would throw away all the detail, so texture every sample on its own.
++	// Shapes of plain colors, without a texture or with a single texel of one, get smooth edges from it too.
++	if (!quad && num_vertices == 3 && (sampling_rate_x_log2 || sampling_rate_y_log2) &&
++	    (!prim.desc.TME || triangle_uses_single_texel(attr, prim.desc)))
++		shade_flat_triangle_per_sample(pos, attr, prim_attr, vec2(
++				float(1u << uint32_t(ctx.tex0.desc.TW)), float(1u << uint32_t(ctx.tex0.desc.TH))));
++	else if (replace_textures && prim.desc.TME && (sampling_rate_x_log2 || sampling_rate_y_log2))
++	{
++		uint32_t tex_index = (prim_attr.tex >> TEX_TEXTURE_INDEX_OFFSET) & ((1u << TEX_TEXTURE_INDEX_BITS) - 1u);
++		if (tex_index < render_pass.tex_infos.size() &&
++		    (render_pass.tex_infos[tex_index].info.flags & TexInfoReplaced) != 0)
++		{
++			if (quad && num_vertices == 2)
++				prim_attr.state &= ~((1u << STATE_BIT_SNAP_RASTER) | (1u << STATE_BIT_SNAP_ATTRIBUTE));
++			else if (num_vertices == 3)
++				shade_flat_triangle_per_sample(pos, attr, prim_attr, render_pass.tex_infos[tex_index].info.sizes.xy());
++		}
++	}
++
+ 	prim_attr.bb = i16vec4(bb);
+ 
+ 	TRACE("Primitive", prim_attr);
+@@ -3015,6 +3123,17 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+ 		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
+ 		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
+ 
++		if (replacer.is_open())
++		{
++			auto &copy = transfer_state.copy;
++			replacer.clear(dst_rect);
++			if (copy.host_data_size_offset == 0 && copy.host_data_size >= copy.host_data_size_required &&
++			    copy.trxpos.desc.DSAX == 0 && copy.trxpos.desc.DSAY == 0)
++			{
++				replacer.upload(dst_rect, uint32_t(copy.bitbltbuf.desc.DBP), copy.host_data, copy.host_data_size_required);
++			}
++		}
++
+ 		// This is an arbitrarily chosen value to deal with known problematic games.
+ 		constexpr uint32_t CopyCacheHazardLimit = 400;
+ 
+@@ -3205,6 +3324,8 @@ void GSInterface::init_transfer()
+ 		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
+ 
+ 		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
++		if (replacer.is_open())
++			replacer.clear(dst_rect);
+ 		tracker.invalidate_texture_cache(render_pass.clut_instance);
+ 		renderer.copy_vram(transfer_state.copy, dst_rect);
+ 		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index 9f05da8..9d426b6 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include "page_tracker.hpp"
++#include "texture_replacer.hpp"
+ #include "gs_renderer.hpp"
+ #include "gs_registers.hpp"
+ #include "device.hpp"
+@@ -191,6 +192,8 @@ struct VSyncInfo
+ 	// Requires a minimum of 4x SSAA to work. 8x SSAA and 16x SSAA adds some super-sampling over the double resolution scanout.
+ 	// For best results, force_progressive must also be used.
+ 	bool high_resolution_scanout;
++	// With high_resolution_scanout and 16x ordered SSAA: every sample becomes a pixel, four times the resolution.
++	bool quad_resolution_scanout;
+ 
+ 	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
+ 	// User is responsible for deinterlacing in whatever way is appropriate.
+@@ -255,6 +258,8 @@ public:
+ 	bool init(Vulkan::Device *device, const GSOptions &options);
+ 	void reset_context_state();
+ 
++	// Uses the larger textures of a texture pack; an empty path stops using them.
++	bool set_texture_pack(const std::string &path, uint32_t skipped_levels);
+ 	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
+ 	void set_debug_mode(const DebugMode &mode);
+ 	void set_hacks(const Hacks &hacks);
+@@ -320,6 +325,9 @@ private:
+ 
+ 	PageTracker tracker;
+ 	GSRenderer renderer;
++	TextureReplacer replacer;
++	bool replace_textures = false;
++	uint64_t unpacking_picture = 0;
+ 	uint32_t vram_size = 0;
+ 	DebugMode debug_mode;
+ 	Hacks hacks;
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index dbe032d..1c2f298 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -9,6 +9,7 @@
+ #include "gs_registers_debug.hpp"
+ #include "bitops.hpp"
+ #include "shaders/slangmosh.hpp"
++#include "shaders/sample_circuit_4x.hpp"
+ #include "shaders/swizzle_utils.h"
+ #include "thread_id.hpp"
+ #include "gs_util.hpp"
+@@ -794,6 +795,12 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+ 	sample_quad[1] = device_->request_program(shaders.quad, shaders.sample_circuit[1]);
+ 	weave_quad = device_->request_program(shaders.quad, shaders.weave);
+ 
++	// Same resources as the normal versions, so their layouts fit.
++	sample_quad_4x[0] = device_->request_program(shaders.quad, device_->request_shader(
++			sample_circuit_4x_vram, sizeof(sample_circuit_4x_vram), &shaders.sample_circuit[0]->get_layout()));
++	sample_quad_4x[1] = device_->request_program(shaders.quad, device_->request_shader(
++			sample_circuit_4x_promoted, sizeof(sample_circuit_4x_promoted), &shaders.sample_circuit[1]->get_layout()));
++
+ 	flush_submit(0);
+ 	// Descriptor indexing is a hard requirement, but timeline semaphore could be elided if really needed.
+ 	// Wave-ops is critical.
+@@ -4127,7 +4134,7 @@ void GSRenderer::transfer_overlap_barrier()
+ }
+ 
+ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img, const DISPFBBits &dispfb,
+-                                     const SamplingRect &rect, uint32_t super_samples,
++                                     const SamplingRect &rect, uint32_t super_samples, uint32_t scale_log2,
+                                      const Vulkan::Image *promoted)
+ {
+ 	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+@@ -4142,18 +4149,15 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+ 	cmd.begin_render_pass(rp_info);
+ 
+ 	cmd.set_opaque_sprite_state();
+-	cmd.set_program(sample_quad[promoted ? 1 : 0]);
++	cmd.set_program((scale_log2 == 2 ? sample_quad_4x : sample_quad)[promoted ? 1 : 0]);
+ 	if (promoted)
+ 		cmd.set_texture(0, 0, promoted->get_view());
+ 	else
+ 		cmd.set_storage_buffer(0, 0, *buffers.gpu);
+ 
+ 	auto valid_extent = rect.valid_extent;
+-	if (super_samples > 1)
+-	{
+-		valid_extent.width *= 2;
+-		valid_extent.height *= 2;
+-	}
++	valid_extent.width <<= scale_log2;
++	valid_extent.height <<= scale_log2;
+ 	cmd.set_scissor({{ 0, 0 }, valid_extent });
+ 
+ 	cmd.set_specialization_constant_mask(0x7);
+@@ -4177,6 +4181,8 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+ 	push.dby = uint32_t(dispfb.DBY);
+ 	push.phase = rect.phase_offset;
+ 	push.phase_stride = rect.phase_stride;
++	if (scale_log2 == 2)
++		push.phase_stride |= uint32_t(dispfb.PSM) << 16;
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 
+ 	cmd.checkpoint("sample-crtc");
+@@ -4316,8 +4322,12 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 	                             priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+ 
+ 	uint32_t super_samples = 1;
++	uint32_t scale_log2 = 0;
+ 	if (high_resolution_scanout)
++	{
+ 		super_samples = 1 << (sampling_rate_x_log2 + sampling_rate_y_log2);
++		scale_log2 = info.quad_resolution_scanout && sampling_rate_x_log2 == 2 && sampling_rate_y_log2 == 2 ? 2 : 1;
++	}
+ 
+ 	if (promoted1 && promoted1->get_create_info().layers < super_samples)
+ 		promoted1 = nullptr;
+@@ -4425,6 +4435,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		high_resolution_scanout = false;
+ 		field_aware_rendering = false;
+ 		super_samples = 1;
++		scale_log2 = 0;
+ 	}
+ 	else if (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && priv.smode1.LC == SMODE1Bits::LC_VGA)
+ 	{
+@@ -4643,13 +4654,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 		if (image_info.width && image_info.height)
+ 		{
+-			if (high_resolution_scanout)
+-			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
+-			}
++			image_info.width <<= scale_log2;
++			image_info.height <<= scale_log2;
+ 			circuit1 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
++			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, scale_log2, promoted1);
+ 			device->set_name(*circuit1, "Circuit1");
+ 		}
+ 
+@@ -4701,13 +4709,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 		if (image_info.width && image_info.height)
+ 		{
+-			if (high_resolution_scanout)
+-			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
+-			}
++			image_info.width <<= scale_log2;
++			image_info.height <<= scale_log2;
+ 			circuit2 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
++			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, scale_log2, promoted2);
+ 			device->set_name(*circuit2, "Circuit2");
+ 		}
+ 
+@@ -4763,11 +4768,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		uint32_t horiz_resolution1 = circuit2 ? circuit2->get_width() : 0;
+ 
+ 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
+-		if (high_resolution_scanout)
+-		{
+-			horiz_resolution0 >>= 1;
+-			horiz_resolution1 >>= 1;
+-		}
++		horiz_resolution0 >>= scale_log2;
++		horiz_resolution1 >>= scale_log2;
+ 
+ 		uint32_t magh1 = priv.display1.MAGH + 1;
+ 		uint32_t magh2 = priv.display2.MAGH + 1;
+@@ -4811,11 +4813,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		auto effective_mode_width = mode_width;
+ 		auto effective_mode_height = mode_height;
+ 
+-		if (high_resolution_scanout)
+-		{
+-			effective_mode_width *= 2;
+-			effective_mode_height *= 2;
+-		}
++		effective_mode_width <<= scale_log2;
++		effective_mode_height <<= scale_log2;
+ 
+ 		bool is_raw_circuit1 =
+ 				circuit1 && !circuit2 && MMOD == PMODEBits::MMOD_ALPHA_ALP && ALP == 0xff &&
+@@ -4837,8 +4836,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+ 			                  info.dst_stage, info.dst_access);
+ 
+-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
+-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
++			result.internal_width = result.image->get_width() >> scale_log2;
++			result.internal_height = result.image->get_height() >> scale_log2;
+ 			result.double_strike = double_strike;
+ 
+ 			flush_submit(0);
+@@ -4848,13 +4847,13 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 	result.internal_width = mode_width;
+ 	result.internal_height = mode_height;
+-	image_info.width = mode_width << int(high_resolution_scanout);
+-	image_info.height = mode_height << int(high_resolution_scanout);
++	image_info.width = mode_width << scale_log2;
++	image_info.height = mode_height << scale_log2;
+ 
+ 	if (field_aware_rendering)
+ 	{
+ 		// Avoid a one line flicker due to field rendering.
+-		image_info.height--;
++		image_info.height -= scale_log2;
+ 	}
+ 
+ 	auto merged = device->create_image(image_info);
+@@ -4920,13 +4919,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				const auto scale = float(1u << scale_log2);
++				vp.x *= scale;
++				vp.y *= scale;
++				vp.width *= scale;
++				vp.height *= scale;
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= float(scale_log2);
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+@@ -4953,13 +4953,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				const auto scale = float(1u << scale_log2);
++				vp.x *= scale;
++				vp.y *= scale;
++				vp.width *= scale;
++				vp.height *= scale;
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= float(scale_log2);
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
+index d9acc50..02e5a31 100644
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -246,6 +246,7 @@ class GSRenderer
+ public:
+ 	explicit GSRenderer(PageTracker &tracker);
+ 	bool init(Vulkan::Device *device, const GSOptions &options);
++	Vulkan::Device &get_device() const { return *device; }
+ 	~GSRenderer();
+ 
+ 	void reserve_primitive_buffers(uint32_t num_primitives);
+@@ -497,7 +498,7 @@ private:
+ 	};
+ 
+ 	void sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img,
+-	                         const DISPFBBits &dispfb, const SamplingRect &rect, uint32_t super_samples,
++	                         const DISPFBBits &dispfb, const SamplingRect &rect, uint32_t super_samples, uint32_t scale_log2,
+ 	                         const Vulkan::Image *promoted);
+ 
+ 	static SamplingRect compute_circuit_rect(const PrivRegisterState &priv, uint32_t phase,
+@@ -539,6 +540,7 @@ private:
+ 	Shaders<> shaders;
+ 	Vulkan::Program *blit_quad = nullptr;
+ 	Vulkan::Program *sample_quad[2] = {};
++	Vulkan::Program *sample_quad_4x[2] = {};
+ 	Vulkan::Program *weave_quad = nullptr;
+ 
+ 	void drain_compilation_tasks();
+diff --git a/gs/shaders/sample_circuit_4x.hpp b/gs/shaders/sample_circuit_4x.hpp
+new file mode 100644
+index 0000000..6d16c37
+--- /dev/null
++++ b/gs/shaders/sample_circuit_4x.hpp
+@@ -0,0 +1,193 @@
++// SPIR-V of sample_circuit_4x_vram.wgsl and sample_circuit_4x_promoted.wgsl, compiled with naga.
++#pragma once
++#include <stdint.h>
++namespace ParallelGS
++{
++static const uint32_t sample_circuit_4x_vram[] = {
++	0x7230203, 0x10300, 0x1c, 0x143, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
++	0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x10f, 0x6e69616d, 0x0, 0x10a, 0x10d, 0x30010,
++	0x10f, 0x7, 0x50048, 0x4, 0x0, 0x23, 0x0, 0x50048, 0x4, 0x1, 0x23, 0x4,
++	0x50048, 0x4, 0x2, 0x23, 0x8, 0x50048, 0x4, 0x3, 0x23, 0xc, 0x50048, 0x4,
++	0x4, 0x23, 0x10, 0x50048, 0x4, 0x5, 0x23, 0x14, 0x40047, 0x5, 0x6, 0x4,
++	0x30047, 0xe, 0x2, 0x50048, 0xe, 0x0, 0x23, 0x0, 0x30047, 0x10, 0x18, 0x40047,
++	0x10, 0x22, 0x0, 0x40047, 0x10, 0x21, 0x0, 0x30047, 0x11, 0x2, 0x50048, 0x11,
++	0x0, 0x23, 0x0, 0x40047, 0x10a, 0xb, 0xf, 0x40047, 0x10d, 0x1e, 0x0, 0x20013,
++	0x2, 0x40015, 0x3, 0x20, 0x0, 0x8001e, 0x4, 0x3, 0x3, 0x3, 0x3, 0x3,
++	0x3, 0x3001d, 0x5, 0x3, 0x20014, 0x6, 0x40017, 0x7, 0x3, 0x2, 0x30016, 0x9,
++	0x20, 0x40017, 0x8, 0x9, 0x4, 0x40017, 0xa, 0x9, 0x3, 0x4002b, 0x3, 0xb,
++	0x400000, 0x4002b, 0x3, 0xc, 0x2, 0x3001e, 0xe, 0x4, 0x40020, 0xf, 0x9, 0xe,
++	0x4003b, 0xf, 0xd, 0x9, 0x3001e, 0x11, 0x5, 0x40020, 0x12, 0xc, 0x11, 0x4003b,
++	0x12, 0x10, 0xc, 0x30021, 0x15, 0x3, 0x40020, 0x16, 0x9, 0x4, 0x4002b, 0x3,
++	0x17, 0x0, 0x4002b, 0x3, 0x19, 0x10, 0x40020, 0x1b, 0x9, 0x3, 0x4002b, 0x3,
++	0x1c, 0x5, 0x30021, 0x22, 0x6, 0x40021, 0x2b, 0x3, 0x7, 0x4002b, 0x3, 0x2d,
++	0x7, 0x4002b, 0x3, 0x2e, 0x1, 0x4002b, 0x3, 0x2f, 0x40, 0x4002b, 0x3, 0x30,
++	0x4, 0x4002b, 0x3, 0x31, 0x3, 0x4002b, 0x3, 0x32, 0x8, 0x4002b, 0x3, 0x33,
++	0x6, 0x4002b, 0x3, 0x34, 0x2000, 0x4002b, 0x3, 0x35, 0x20, 0x4002b, 0x3, 0x36,
++	0x100, 0x4002b, 0x3, 0x37, 0x3fffff, 0x40020, 0x39, 0x7, 0x3, 0x3002e, 0x3, 0x3a,
++	0x50021, 0xb6, 0x3, 0x3, 0x3, 0x40020, 0xb8, 0xc, 0x5, 0x4002b, 0x3, 0xba,
++	0xffff, 0x40020, 0xbf, 0xc, 0x3, 0x50021, 0xcd, 0x8, 0x7, 0x3, 0x4002b, 0x3,
++	0xd0, 0x1f, 0x4002b, 0x3, 0xd1, 0xa, 0x4002b, 0x9, 0xd2, 0x437f0000, 0x6002c, 0xa,
++	0xd3, 0xd2, 0xd2, 0xd2, 0x4002b, 0x3, 0xd4, 0xf, 0x4002b, 0x9, 0xd5, 0x3f008081,
++	0x40021, 0xf6, 0x6, 0x7, 0x4002b, 0x3, 0xf9, 0xffffff, 0x4002b, 0x3, 0xfa, 0xffffffff,
++	0x40020, 0x10b, 0x1, 0x8, 0x4003b, 0x10b, 0x10a, 0x1, 0x40020, 0x10e, 0x3, 0x8,
++	0x4003b, 0x10e, 0x10d, 0x3, 0x30021, 0x110, 0x2, 0x5002c, 0x7, 0x113, 0x31, 0x31,
++	0x5002c, 0x7, 0x114, 0xc, 0xc, 0x40017, 0x116, 0x9, 0x2, 0x4002b, 0x9, 0x118,
++	0x0, 0x5002c, 0x116, 0x119, 0x118, 0x118, 0x4002b, 0x9, 0x11a, 0x4f7fffff, 0x5002c, 0x116,
++	0x11b, 0x11a, 0x11a, 0x50036, 0x3, 0x14, 0x0, 0x15, 0x200f8, 0x13, 0x50041, 0x16,
++	0x18, 0xd, 0x17, 0x200f9, 0x1a, 0x200f8, 0x1a, 0x50041, 0x1b, 0x1d, 0x18, 0x1c,
++	0x4003d, 0x3, 0x1e, 0x1d, 0x500c2, 0x3, 0x1f, 0x1e, 0x19, 0x200fe, 0x1f, 0x10038,
++	0x50036, 0x6, 0x21, 0x0, 0x22, 0x200f8, 0x20, 0x50041, 0x16, 0x23, 0xd, 0x17,
++	0x200f9, 0x24, 0x200f8, 0x24, 0x40039, 0x3, 0x25, 0x14, 0x500c7, 0x3, 0x26, 0x25,
++	0xc, 0x500ab, 0x6, 0x27, 0x26, 0x17, 0x200fe, 0x27, 0x10038, 0x50036, 0x3, 0x2a,
++	0x0, 0x2b, 0x30037, 0x7, 0x29, 0x200f8, 0x28, 0x5003b, 0x39, 0x38, 0x7, 0x3a,
++	0x50041, 0x16, 0x2c, 0xd, 0x17, 0x200f9, 0x3b, 0x200f8, 0x3b, 0x50051, 0x3, 0x3c,
++	0x29, 0x0, 0x50051, 0x3, 0x3d, 0x29, 0x1, 0x500c7, 0x3, 0x3e, 0x3d, 0x2d,
++	0x500c2, 0x3, 0x3f, 0x3e, 0x2e, 0x50084, 0x3, 0x40, 0x3f, 0x2f, 0x40039, 0x6,
++	0x41, 0x21, 0x300f7, 0x42, 0x0, 0x400fa, 0x41, 0x43, 0x42, 0x200f8, 0x43, 0x500c2,
++	0x3, 0x44, 0x3c, 0x30, 0x500c7, 0x3, 0x45, 0x44, 0x31, 0x500c2, 0x3, 0x46,
++	0x3d, 0x31, 0x500c7, 0x3, 0x47, 0x46, 0x2d, 0x40039, 0x3, 0x48, 0x14, 0x500aa,
++	0x6, 0x49, 0x48, 0xc, 0x300f7, 0x4a, 0x0, 0x400fa, 0x49, 0x4b, 0x4c, 0x200f8,
++	0x4b, 0x500c7, 0x3, 0x4d, 0x47, 0x2e, 0x500c7, 0x3, 0x4e, 0x45, 0x2e, 0x500c4,
++	0x3, 0x4f, 0x4e, 0x2e, 0x500c5, 0x3, 0x50, 0x4d, 0x4f, 0x500c7, 0x3, 0x51,
++	0x47, 0xc, 0x500c4, 0x3, 0x52, 0x51, 0x2e, 0x500c5, 0x3, 0x53, 0x50, 0x52,
++	0x500c7, 0x3, 0x54, 0x45, 0xc, 0x500c4, 0x3, 0x55, 0x54, 0xc, 0x500c5, 0x3,
++	0x56, 0x53, 0x55, 0x500c7, 0x3, 0x57, 0x47, 0x30, 0x500c4, 0x3, 0x58, 0x57,
++	0xc, 0x500c5, 0x3, 0x59, 0x56, 0x58, 0x3003e, 0x38, 0x59, 0x200f9, 0x4a, 0x200f8,
++	0x4c, 0x500c7, 0x3, 0x5a, 0x47, 0x2e, 0x500c7, 0x3, 0x5b, 0x45, 0x2e, 0x500c4,
++	0x3, 0x5c, 0x5b, 0x2e, 0x500c5, 0x3, 0x5d, 0x5a, 0x5c, 0x500c7, 0x3, 0x5e,
++	0x47, 0x30, 0x500c5, 0x3, 0x5f, 0x5d, 0x5e, 0x500c7, 0x3, 0x60, 0x47, 0xc,
++	0x500c4, 0x3, 0x61, 0x60, 0xc, 0x500c5, 0x3, 0x62, 0x5f, 0x61, 0x500c7, 0x3,
++	0x63, 0x45, 0xc, 0x500c4, 0x3, 0x64, 0x63, 0x31, 0x500c5, 0x3, 0x65, 0x62,
++	0x64, 0x3003e, 0x38, 0x65, 0x200f9, 0x4a, 0x200f8, 0x4a, 0x500c7, 0x3, 0x66, 0x3c,
++	0x32, 0x500c2, 0x3, 0x67, 0x66, 0x31, 0x500c7, 0x3, 0x68, 0x3c, 0x2e, 0x500c4,
++	0x3, 0x69, 0x68, 0x2e, 0x500c5, 0x3, 0x6a, 0x67, 0x69, 0x500c7, 0x3, 0x6b,
++	0x3d, 0x2e, 0x500c4, 0x3, 0x6c, 0x6b, 0xc, 0x500c5, 0x3, 0x6d, 0x6a, 0x6c,
++	0x500c7, 0x3, 0x6e, 0x3c, 0xc, 0x500c4, 0x3, 0x6f, 0x6e, 0xc, 0x500c5, 0x3,
++	0x70, 0x6d, 0x6f, 0x500c7, 0x3, 0x71, 0x3c, 0x30, 0x500c4, 0x3, 0x72, 0x71,
++	0xc, 0x500c5, 0x3, 0x73, 0x70, 0x72, 0x500c2, 0x3, 0x74, 0x3d, 0x33, 0x50041,
++	0x1b, 0x75, 0x2c, 0x2e, 0x4003d, 0x3, 0x76, 0x75, 0x50084, 0x3, 0x77, 0x74,
++	0x76, 0x500c2, 0x3, 0x78, 0x3c, 0x33, 0x50080, 0x3, 0x79, 0x77, 0x78, 0x50084,
++	0x3, 0x7a, 0x79, 0x34, 0x50041, 0x1b, 0x7b, 0x2c, 0x17, 0x4003d, 0x3, 0x7c,
++	0x7b, 0x50084, 0x3, 0x7d, 0x7c, 0x35, 0x4003d, 0x3, 0x7e, 0x38, 0x50080, 0x3,
++	0x7f, 0x7d, 0x7e, 0x50084, 0x3, 0x80, 0x7f, 0x36, 0x50080, 0x3, 0x81, 0x7a,
++	0x80, 0x50080, 0x3, 0x82, 0x81, 0x40, 0x50084, 0x3, 0x83, 0x73, 0xc, 0x50080,
++	0x3, 0x84, 0x82, 0x83, 0x500c7, 0x3, 0x85, 0x84, 0x37, 0x200fe, 0x85, 0x200f8,
++	0x42, 0x500c2, 0x3, 0x86, 0x3c, 0x31, 0x500c7, 0x3, 0x87, 0x86, 0x2d, 0x500c2,
++	0x3, 0x88, 0x3d, 0x31, 0x500c7, 0x3, 0x89, 0x88, 0x31, 0x500c7, 0x3, 0x8a,
++	0x87, 0x2e, 0x500c7, 0x3, 0x8b, 0x89, 0x2e, 0x500c4, 0x3, 0x8c, 0x8b, 0x2e,
++	0x500c5, 0x3, 0x8d, 0x8a, 0x8c, 0x500c7, 0x3, 0x8e, 0x87, 0xc, 0x500c4, 0x3,
++	0x8f, 0x8e, 0x2e, 0x500c5, 0x3, 0x90, 0x8d, 0x8f, 0x500c7, 0x3, 0x91, 0x89,
++	0xc, 0x500c4, 0x3, 0x92, 0x91, 0xc, 0x500c5, 0x3, 0x93, 0x90, 0x92, 0x500c7,
++	0x3, 0x94, 0x87, 0x30, 0x500c4, 0x3, 0x95, 0x94, 0xc, 0x500c5, 0x3, 0x96,
++	0x93, 0x95, 0x500c7, 0x3, 0x97, 0x3c, 0x2e, 0x500c7, 0x3, 0x98, 0x3d, 0x2e,
++	0x500c4, 0x3, 0x99, 0x98, 0x2e, 0x500c5, 0x3, 0x9a, 0x97, 0x99, 0x500c7, 0x3,
++	0x9b, 0x3c, 0xc, 0x500c4, 0x3, 0x9c, 0x9b, 0x2e, 0x500c5, 0x3, 0x9d, 0x9a,
++	0x9c, 0x500c7, 0x3, 0x9e, 0x3c, 0x30, 0x500c4, 0x3, 0x9f, 0x9e, 0x2e, 0x500c5,
++	0x3, 0xa0, 0x9d, 0x9f, 0x500c2, 0x3, 0xa1, 0x3d, 0x1c, 0x50041, 0x1b, 0xa2,
++	0x2c, 0x2e, 0x4003d, 0x3, 0xa3, 0xa2, 0x50084, 0x3, 0xa4, 0xa1, 0xa3, 0x500c2,
++	0x3, 0xa5, 0x3c, 0x33, 0x50080, 0x3, 0xa6, 0xa4, 0xa5, 0x50084, 0x3, 0xa7,
++	0xa6, 0x34, 0x50041, 0x1b, 0xa8, 0x2c, 0x17, 0x4003d, 0x3, 0xa9, 0xa8, 0x50084,
++	0x3, 0xaa, 0xa9, 0x35, 0x50080, 0x3, 0xab, 0xaa, 0x96, 0x50084, 0x3, 0xac,
++	0xab, 0x36, 0x50080, 0x3, 0xad, 0xa7, 0xac, 0x50080, 0x3, 0xae, 0xad, 0x40,
++	0x50084, 0x3, 0xaf, 0xa0, 0x30, 0x50080, 0x3, 0xb0, 0xae, 0xaf, 0x500c7, 0x3,
++	0xb1, 0xb0, 0x37, 0x200fe, 0xb1, 0x10038, 0x50036, 0x3, 0xb5, 0x0, 0xb6, 0x30037,
++	0x3, 0xb3, 0x30037, 0x3, 0xb4, 0x200f8, 0xb2, 0x50041, 0x16, 0xb7, 0xd, 0x17,
++	0x50041, 0xb8, 0xb9, 0x10, 0x17, 0x200f9, 0xbb, 0x200f8, 0xbb, 0x50084, 0x3, 0xbc,
++	0xb4, 0xb, 0x50080, 0x3, 0xbd, 0xb3, 0xbc, 0x500c2, 0x3, 0xbe, 0xbd, 0xc,
++	0x50041, 0xbf, 0xc0, 0xb9, 0xbe, 0x4003d, 0x3, 0xc1, 0xc0, 0x40039, 0x6, 0xc2,
++	0x21, 0x300f7, 0xc3, 0x0, 0x400fa, 0xc2, 0xc4, 0xc3, 0x200f8, 0xc4, 0x500c7, 0x3,
++	0xc5, 0xb3, 0xc, 0x50084, 0x3, 0xc6, 0xc5, 0x32, 0x500c2, 0x3, 0xc7, 0xc1,
++	0xc6, 0x500c7, 0x3, 0xc8, 0xc7, 0xba, 0x200fe, 0xc8, 0x200f8, 0xc3, 0x200fe, 0xc1,
++	0x10038, 0x50036, 0x8, 0xcc, 0x0, 0xcd, 0x30037, 0x7, 0xca, 0x30037, 0x3, 0xcb,
++	0x200f8, 0xc9, 0x50041, 0x16, 0xce, 0xd, 0x17, 0x50041, 0xb8, 0xcf, 0x10, 0x17,
++	0x200f9, 0xd6, 0x200f8, 0xd6, 0x50039, 0x3, 0xd7, 0x2a, 0xca, 0x60039, 0x3, 0xd8,
++	0xb5, 0xd7, 0xcb, 0x40039, 0x6, 0xd9, 0x21, 0x300f7, 0xda, 0x0, 0x400fa, 0xd9,
++	0xdb, 0xda, 0x200f8, 0xdb, 0x500c7, 0x3, 0xdc, 0xd8, 0xd0, 0x500c4, 0x3, 0xdd,
++	0xdc, 0x31, 0x40070, 0x9, 0xde, 0xdd, 0x500c2, 0x3, 0xdf, 0xd8, 0x1c, 0x500c7,
++	0x3, 0xe0, 0xdf, 0xd0, 0x500c4, 0x3, 0xe1, 0xe0, 0x31, 0x40070, 0x9, 0xe2,
++	0xe1, 0x500c2, 0x3, 0xe3, 0xd8, 0xd1, 0x500c7, 0x3, 0xe4, 0xe3, 0xd0, 0x500c4,
++	0x3, 0xe5, 0xe4, 0x31, 0x40070, 0x9, 0xe6, 0xe5, 0x60050, 0xa, 0xe7, 0xde,
++	0xe2, 0xe6, 0x50088, 0xa, 0xe8, 0xe7, 0xd3, 0x500c2, 0x3, 0xe9, 0xd8, 0xd4,
++	0x40070, 0x9, 0xea, 0xe9, 0x50050, 0x8, 0xeb, 0xe8, 0xea, 0x200fe, 0xeb, 0x200f8,
++	0xda, 0x6000c, 0x8, 0xec, 0x1, 0x40, 0xd8, 0x40039, 0x3, 0xed, 0x14, 0x500ab,
++	0x6, 0xee, 0xed, 0x17, 0x300f7, 0xef, 0x0, 0x400fa, 0xee, 0xf0, 0xef, 0x200f8,
++	0xf0, 0x8004f, 0xa, 0xf1, 0xec, 0xec, 0x0, 0x1, 0x2, 0x50050, 0x8, 0xf2,
++	0xf1, 0xd5, 0x200fe, 0xf2, 0x200f8, 0xef, 0x200fe, 0xec, 0x10038, 0x50036, 0x6, 0xf5,
++	0x0, 0xf6, 0x30037, 0x7, 0xf4, 0x200f8, 0xf3, 0x50041, 0x16, 0xf7, 0xd, 0x17,
++	0x50041, 0xb8, 0xf8, 0x10, 0x17, 0x200f9, 0xfb, 0x200f8, 0xfb, 0x50039, 0x3, 0xfc,
++	0x2a, 0xf4, 0x60039, 0x3, 0xfd, 0xb5, 0xfc, 0x2e, 0x40039, 0x6, 0xfe, 0x21,
++	0x300f7, 0xff, 0x0, 0x400fa, 0xfe, 0x100, 0xff, 0x200f8, 0x100, 0x500aa, 0x6, 0x101,
++	0xfd, 0xba, 0x200fe, 0x101, 0x200f8, 0xff, 0x40039, 0x3, 0x102, 0x14, 0x500ab, 0x6,
++	0x103, 0x102, 0x17, 0x300f7, 0x104, 0x0, 0x400fa, 0x103, 0x105, 0x104, 0x200f8, 0x105,
++	0x500c7, 0x3, 0x106, 0xfd, 0xf9, 0x500aa, 0x6, 0x107, 0x106, 0xf9, 0x200fe, 0x107,
++	0x200f8, 0x104, 0x500aa, 0x6, 0x108, 0xfd, 0xfa, 0x200fe, 0x108, 0x10038, 0x50036, 0x2,
++	0x10f, 0x0, 0x110, 0x200f8, 0x109, 0x4003d, 0x8, 0x10c, 0x10a, 0x50041, 0x16, 0x111,
++	0xd, 0x17, 0x50041, 0xb8, 0x112, 0x10, 0x17, 0x200f9, 0x115, 0x200f8, 0x115, 0x7004f,
++	0x116, 0x117, 0x10c, 0x10c, 0x0, 0x1, 0x8000c, 0x116, 0x11c, 0x1, 0x2b, 0x117,
++	0x119, 0x11b, 0x4006d, 0x7, 0x11d, 0x11c, 0x500c7, 0x7, 0x11e, 0x11d, 0x113, 0x500c2,
++	0x7, 0x11f, 0x11d, 0x114, 0x50041, 0x1b, 0x120, 0x111, 0x1c, 0x4003d, 0x3, 0x121,
++	0x120, 0x500c7, 0x3, 0x122, 0x121, 0xba, 0x50050, 0x7, 0x123, 0x2e, 0x122, 0x50084,
++	0x7, 0x124, 0x11f, 0x123, 0x50041, 0x1b, 0x125, 0x111, 0xc, 0x4003d, 0x3, 0x126,
++	0x125, 0x50041, 0x1b, 0x127, 0x111, 0x31, 0x4003d, 0x3, 0x128, 0x127, 0x50041, 0x1b,
++	0x129, 0x111, 0x30, 0x4003d, 0x3, 0x12a, 0x129, 0x50080, 0x3, 0x12b, 0x128, 0x12a,
++	0x50050, 0x7, 0x12c, 0x126, 0x12b, 0x50080, 0x7, 0x12d, 0x124, 0x12c, 0x50039, 0x6,
++	0x12e, 0xf5, 0x12d, 0x400a8, 0x6, 0x12f, 0x12e, 0x300f7, 0x130, 0x0, 0x400fa, 0x12f,
++	0x131, 0x130, 0x200f8, 0x131, 0x60039, 0x8, 0x132, 0xcc, 0x12d, 0x17, 0x3003e, 0x10d,
++	0x132, 0x100fd, 0x200f8, 0x130, 0x50051, 0x3, 0x133, 0x11e, 0x1, 0x500c2, 0x3, 0x134,
++	0x133, 0x2e, 0x50051, 0x3, 0x135, 0x11e, 0x0, 0x500c2, 0x3, 0x136, 0x135, 0x2e,
++	0x500c4, 0x3, 0x137, 0x136, 0x2e, 0x500c5, 0x3, 0x138, 0x134, 0x137, 0x50084, 0x3,
++	0x139, 0x138, 0x30, 0x50080, 0x3, 0x13a, 0xc, 0x139, 0x50051, 0x3, 0x13b, 0x11e,
++	0x1, 0x500c7, 0x3, 0x13c, 0x13b, 0x2e, 0x50051, 0x3, 0x13d, 0x11e, 0x0, 0x500c7,
++	0x3, 0x13e, 0x13d, 0x2e, 0x500c4, 0x3, 0x13f, 0x13e, 0x2e, 0x500c5, 0x3, 0x140,
++	0x13c, 0x13f, 0x50080, 0x3, 0x141, 0x13a, 0x140, 0x60039, 0x8, 0x142, 0xcc, 0x12d,
++	0x141, 0x3003e, 0x10d, 0x142, 0x100fd, 0x10038,
++};
++static const uint32_t sample_circuit_4x_promoted[] = {
++	0x7230203, 0x10300, 0x1c, 0x67, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
++	0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x2b, 0x6e69616d, 0x0, 0x26, 0x29, 0x30010,
++	0x2b, 0x7, 0x50048, 0x4, 0x0, 0x23, 0x0, 0x50048, 0x4, 0x1, 0x23, 0x4,
++	0x50048, 0x4, 0x2, 0x23, 0x8, 0x50048, 0x4, 0x3, 0x23, 0xc, 0x50048, 0x4,
++	0x4, 0x23, 0x10, 0x50048, 0x4, 0x5, 0x23, 0x14, 0x30047, 0xc, 0x2, 0x50048,
++	0xc, 0x0, 0x23, 0x0, 0x40047, 0xe, 0x22, 0x0, 0x40047, 0xe, 0x21, 0x0,
++	0x40047, 0x26, 0xb, 0xf, 0x40047, 0x29, 0x1e, 0x0, 0x20013, 0x2, 0x40015, 0x3,
++	0x20, 0x0, 0x8001e, 0x4, 0x3, 0x3, 0x3, 0x3, 0x3, 0x3, 0x30016, 0x6,
++	0x20, 0x90019, 0x5, 0x6, 0x1, 0x0, 0x1, 0x0, 0x1, 0x0, 0x40017, 0x7,
++	0x3, 0x2, 0x40017, 0x8, 0x6, 0x4, 0x20014, 0x9, 0x4002b, 0x3, 0xa, 0x1,
++	0x3001e, 0xc, 0x4, 0x40020, 0xd, 0x9, 0xc, 0x4003b, 0xd, 0xb, 0x9, 0x40020,
++	0xf, 0x0, 0x5, 0x4003b, 0xf, 0xe, 0x0, 0x50021, 0x14, 0x8, 0x7, 0x3,
++	0x40015, 0x16, 0x20, 0x1, 0x4002b, 0x16, 0x17, 0x0, 0x40017, 0x19, 0x16, 0x2,
++	0x40017, 0x1c, 0x16, 0x3, 0x40021, 0x22, 0x9, 0x7, 0x30029, 0x9, 0x23, 0x40020,
++	0x27, 0x1, 0x8, 0x4003b, 0x27, 0x26, 0x1, 0x40020, 0x2a, 0x3, 0x8, 0x4003b,
++	0x2a, 0x29, 0x3, 0x30021, 0x2c, 0x2, 0x40020, 0x2d, 0x9, 0x4, 0x4002b, 0x3,
++	0x2e, 0x0, 0x4002b, 0x3, 0x31, 0x3, 0x5002c, 0x7, 0x32, 0x31, 0x31, 0x4002b,
++	0x3, 0x33, 0x2, 0x5002c, 0x7, 0x34, 0x33, 0x33, 0x4002b, 0x3, 0x35, 0xffff,
++	0x4002b, 0x3, 0x36, 0x4, 0x40017, 0x38, 0x6, 0x2, 0x4002b, 0x6, 0x3a, 0x0,
++	0x5002c, 0x38, 0x3b, 0x3a, 0x3a, 0x4002b, 0x6, 0x3c, 0x4f7fffff, 0x5002c, 0x38, 0x3d,
++	0x3c, 0x3c, 0x40020, 0x42, 0x9, 0x3, 0x4002b, 0x3, 0x43, 0x5, 0x50036, 0x8,
++	0x13, 0x0, 0x14, 0x30037, 0x7, 0x11, 0x30037, 0x3, 0x12, 0x200f8, 0x10, 0x4003d,
++	0x5, 0x15, 0xe, 0x200f9, 0x18, 0x200f8, 0x18, 0x4007c, 0x19, 0x1a, 0x11, 0x4007c,
++	0x16, 0x1b, 0x12, 0x50050, 0x1c, 0x1d, 0x1a, 0x1b, 0x7005f, 0x8, 0x1e, 0x15,
++	0x1d, 0x2, 0x17, 0x200fe, 0x1e, 0x10038, 0x50036, 0x9, 0x21, 0x0, 0x22, 0x30037,
++	0x7, 0x20, 0x200f8, 0x1f, 0x200f9, 0x24, 0x200f8, 0x24, 0x200fe, 0x23, 0x10038, 0x50036,
++	0x2, 0x2b, 0x0, 0x2c, 0x200f8, 0x25, 0x4003d, 0x8, 0x28, 0x26, 0x50041, 0x2d,
++	0x2f, 0xb, 0x2e, 0x4003d, 0x5, 0x30, 0xe, 0x200f9, 0x37, 0x200f8, 0x37, 0x7004f,
++	0x38, 0x39, 0x28, 0x28, 0x0, 0x1, 0x8000c, 0x38, 0x3e, 0x1, 0x2b, 0x39,
++	0x3b, 0x3d, 0x4006d, 0x7, 0x3f, 0x3e, 0x500c7, 0x7, 0x40, 0x3f, 0x32, 0x500c2,
++	0x7, 0x41, 0x3f, 0x34, 0x50041, 0x42, 0x44, 0x2f, 0x43, 0x4003d, 0x3, 0x45,
++	0x44, 0x500c7, 0x3, 0x46, 0x45, 0x35, 0x50050, 0x7, 0x47, 0xa, 0x46, 0x50084,
++	0x7, 0x48, 0x41, 0x47, 0x50041, 0x42, 0x49, 0x2f, 0x33, 0x4003d, 0x3, 0x4a,
++	0x49, 0x50041, 0x42, 0x4b, 0x2f, 0x31, 0x4003d, 0x3, 0x4c, 0x4b, 0x50041, 0x42,
++	0x4d, 0x2f, 0x36, 0x4003d, 0x3, 0x4e, 0x4d, 0x50080, 0x3, 0x4f, 0x4c, 0x4e,
++	0x50050, 0x7, 0x50, 0x4a, 0x4f, 0x50080, 0x7, 0x51, 0x48, 0x50, 0x50039, 0x9,
++	0x52, 0x21, 0x51, 0x400a8, 0x9, 0x53, 0x52, 0x300f7, 0x54, 0x0, 0x400fa, 0x53,
++	0x55, 0x54, 0x200f8, 0x55, 0x60039, 0x8, 0x56, 0x13, 0x51, 0x2e, 0x3003e, 0x29,
++	0x56, 0x100fd, 0x200f8, 0x54, 0x50051, 0x3, 0x57, 0x40, 0x1, 0x500c2, 0x3, 0x58,
++	0x57, 0xa, 0x50051, 0x3, 0x59, 0x40, 0x0, 0x500c2, 0x3, 0x5a, 0x59, 0xa,
++	0x500c4, 0x3, 0x5b, 0x5a, 0xa, 0x500c5, 0x3, 0x5c, 0x58, 0x5b, 0x50084, 0x3,
++	0x5d, 0x5c, 0x36, 0x50080, 0x3, 0x5e, 0xa, 0x5d, 0x50051, 0x3, 0x5f, 0x40,
++	0x1, 0x500c7, 0x3, 0x60, 0x5f, 0xa, 0x50051, 0x3, 0x61, 0x40, 0x0, 0x500c7,
++	0x3, 0x62, 0x61, 0xa, 0x500c4, 0x3, 0x63, 0x62, 0xa, 0x500c5, 0x3, 0x64,
++	0x60, 0x63, 0x50080, 0x3, 0x65, 0x5e, 0x64, 0x60039, 0x8, 0x66, 0x13, 0x51,
++	0x65, 0x3003e, 0x29, 0x66, 0x100fd, 0x10038,
++};
++}
+diff --git a/gs/shaders/sample_circuit_4x_promoted.wgsl b/gs/shaders/sample_circuit_4x_promoted.wgsl
+new file mode 100644
+index 0000000..0862bd1
+--- /dev/null
++++ b/gs/shaders/sample_circuit_4x_promoted.wgsl
+@@ -0,0 +1,13 @@
++struct Regs { fbp: u32, fbw: u32, dbx: u32, dby: u32, phase: u32, phase_stride_psm: u32 }
++var<immediate> r: Regs;
++@group(0) @binding(0) var promoted: texture_2d_array<f32>;
++fn at(c: vec2u, slice: u32) -> vec4f { return textureLoad(promoted, vec2i(c), i32(slice), 0); }
++fn valid(c: vec2u) -> bool { return true; }
++const BASE = 1u;
++@fragment fn main(@builtin(position) position: vec4f) -> @location(0) vec4f {
++    let p = vec2u(position.xy); let s = p & vec2u(3u);
++    let c = (p >> vec2u(2u)) * vec2u(1u, r.phase_stride_psm & 0xffffu) + vec2u(r.dbx, r.dby + r.phase);
++    if (!valid(c)) { return at(c, 0u); }
++    // The 16 samples form a 4x4 grid; their number's bits are y0 x0 y1 x1.
++    return at(c, BASE + ((s.y >> 1u) | ((s.x >> 1u) << 1u)) * 4u + ((s.y & 1u) | ((s.x & 1u) << 1u)));
++}
+diff --git a/gs/shaders/sample_circuit_4x_vram.wgsl b/gs/shaders/sample_circuit_4x_vram.wgsl
+new file mode 100644
+index 0000000..1e5fbe8
+--- /dev/null
++++ b/gs/shaders/sample_circuit_4x_vram.wgsl
+@@ -0,0 +1,49 @@
++struct Regs { fbp: u32, fbw: u32, dbx: u32, dby: u32, phase: u32, phase_stride_psm: u32 }
++var<immediate> r: Regs;
++@group(0) @binding(0) var<storage, read> vram: array<u32>;
++const SIZE = 4194304u;
++const BASE = 2u;
++fn psm() -> u32 { return r.phase_stride_psm >> 16u; }
++fn is16() -> bool { return (psm() & 2u) != 0u; }
++// byte address of a pixel in the PS2's memory layout
++fn address(c: vec2u) -> u32 {
++    let x = c.x; let y = c.y; let col = ((y & 7u) >> 1u) * 64u;
++    if (is16()) {
++        let bx = (x >> 4u) & 3u; let by = (y >> 3u) & 7u; var block: u32;
++        if (psm() == 2u) { block = (by & 1u) | ((bx & 1u) << 1u) | ((by & 2u) << 1u) | ((bx & 2u) << 2u) | ((by & 4u) << 2u); }
++        else { block = (by & 1u) | ((bx & 1u) << 1u) | (by & 4u) | ((by & 2u) << 2u) | ((bx & 2u) << 3u); }
++        let p = ((x & 8u) >> 3u) | ((x & 1u) << 1u) | ((y & 1u) << 2u) | ((x & 2u) << 2u) | ((x & 4u) << 2u);
++        return (((y >> 6u) * r.fbw + (x >> 6u)) * 8192u + (r.fbp * 32u + block) * 256u + col + p * 2u) & (SIZE - 1u);
++    }
++    let bx = (x >> 3u) & 7u; let by = (y >> 3u) & 3u;
++    let block = (bx & 1u) | ((by & 1u) << 1u) | ((bx & 2u) << 1u) | ((by & 2u) << 2u) | ((bx & 4u) << 2u);
++    let p = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) | ((x & 4u) << 1u);
++    return (((y >> 5u) * r.fbw + (x >> 6u)) * 8192u + (r.fbp * 32u + block) * 256u + col + p * 4u) & (SIZE - 1u);
++}
++fn word(a: u32, slice: u32) -> u32 {
++    let v = vram[(a + slice * SIZE) >> 2u];
++    if (is16()) { return (v >> ((a & 2u) * 8u)) & 0xffffu; }
++    return v;
++}
++fn at(c: vec2u, slice: u32) -> vec4f {
++    let v = word(address(c), slice);
++    if (is16()) {
++        return vec4f(vec3f(f32((v & 31u) << 3u), f32(((v >> 5u) & 31u) << 3u), f32(((v >> 10u) & 31u) << 3u)) / 255.0, f32(v >> 15u));
++    }
++    let o = unpack4x8unorm(v);
++    if (psm() != 0u) { return vec4f(o.rgb, 128.0 / 255.0); }
++    return o;
++}
++fn valid(c: vec2u) -> bool {
++    let v = word(address(c), 1u);
++    if (is16()) { return v == 0xffffu; }
++    if (psm() != 0u) { return (v & 0xffffffu) == 0xffffffu; }
++    return v == 0xffffffffu;
++}
++@fragment fn main(@builtin(position) position: vec4f) -> @location(0) vec4f {
++    let p = vec2u(position.xy); let s = p & vec2u(3u);
++    let c = (p >> vec2u(2u)) * vec2u(1u, r.phase_stride_psm & 0xffffu) + vec2u(r.dbx, r.dby + r.phase);
++    if (!valid(c)) { return at(c, 0u); }
++    // The 16 samples form a 4x4 grid; their number's bits are y0 x0 y1 x1.
++    return at(c, BASE + ((s.y >> 1u) | ((s.x >> 1u) << 1u)) * 4u + ((s.y & 1u) | ((s.x & 1u) << 1u)));
++}
+diff --git a/gs/texture_replacer.cpp b/gs/texture_replacer.cpp
+new file mode 100644
+index 0000000..b5c2669
+--- /dev/null
++++ b/gs/texture_replacer.cpp
+@@ -0,0 +1,265 @@
++#include "texture_replacer.hpp"
++#include "gs_registers.hpp"
++#include "gs_util.hpp"
++#include "muglm/muglm_impl.hpp"
++#include "logging.hpp"
++#include "shaders/swizzle_utils.h"
++#include <algorithm>
++#include <string.h>
++
++namespace ParallelGS
++{
++static constexpr uint32_t PackedType = 7;
++
++static uint64_t combine(uint64_t texture, uint64_t palette)
++{
++	return texture ^ (palette * 0x9E3779B97F4A7C15ull);
++}
++
++// The same as hash() in tools/upscale.js
++uint64_t TextureReplacer::content_hash(const void *data, size_t size)
++{
++	uint32_t x = 0x9E3779B1u, y = 0x85EBCA77u;
++	auto *bytes = static_cast<const uint8_t *>(data);
++	for (size_t i = 0; i + 8 <= size; i += 8)
++	{
++		uint32_t w[2];
++		memcpy(w, bytes + i, sizeof(w));
++		x = (x ^ w[0]) * 0x9E3779B1u;
++		x ^= x >> 15;
++		y = (y ^ w[1] ^ x) * 0x85EBCA77u;
++		y ^= y >> 13;
++	}
++	return (uint64_t(x) << 32) | y;
++}
++
++TextureReplacer::~TextureReplacer()
++{
++	if (thread.joinable())
++	{
++		{
++			std::lock_guard<std::mutex> holder{lock};
++			stop = true;
++		}
++		cond.notify_one();
++		thread.join();
++	}
++	if (file)
++		fclose(file);
++}
++
++bool TextureReplacer::open(const std::string &path)
++{
++	if (file)
++		return true;
++	FILE *f = fopen(path.c_str(), "rb");
++	if (!f)
++		return false;
++
++	uint32_t head[4];
++	std::vector<FileEntry> list;
++	bool ok = fread(head, sizeof(head), 1, f) == 1 && memcmp(head, "OTTX", 4) == 0 && head[1] == 1 && head[2] < 100000;
++	if (ok)
++	{
++		list.resize(head[2]);
++		ok = fread(list.data(), sizeof(FileEntry), list.size(), f) == list.size();
++	}
++	if (!ok)
++	{
++		LOGE("Not a texture pack: %s\n", path.c_str());
++		fclose(f);
++		return false;
++	}
++
++	entries.resize(list.size());
++	for (size_t i = 0; i < list.size(); i++)
++	{
++		auto &e = list[i];
++		entries[i].file = e;
++		entries[i].state = State::OnDisk;
++		lookup[combine((uint64_t(e.key[0]) << 32) | e.key[1], (uint64_t(e.key[2]) << 32) | e.key[3])] = uint32_t(i);
++	}
++	file = f;
++	thread = std::thread(&TextureReplacer::read_loop, this);
++	return true;
++}
++
++void TextureReplacer::clear(const PageRect &rect)
++{
++	for (uint32_t y = 0; y < rect.page_height; y++)
++	{
++		for (uint32_t x = 0; x < rect.page_width; x++)
++		{
++			uint32_t page = rect.base_page + y * rect.page_stride + x;
++			for (uint32_t b = 0; b < 32; b++)
++			{
++				if ((rect.block_mask & (1u << b)) == 0)
++					continue;
++				auto &owner = owners[(page * 32 + b) & (NumBlocks - 1)];
++				if (owner.id && contents[owner.base].id == owner.id)
++					contents[owner.base] = {};
++				owner = {};
++			}
++		}
++	}
++}
++
++void TextureReplacer::upload(const PageRect &rect, uint32_t base, const void *data, size_t size)
++{
++	set_content(rect, base, content_hash(data, size));
++}
++
++void TextureReplacer::unpacked(const PageRect &rect, uint32_t base, uint64_t hash)
++{
++	set_content(rect, base, hash);
++}
++
++uint64_t TextureReplacer::packed_picture_at(uint32_t base) const
++{
++	uint64_t hash = uploaded_at(base);
++	auto itr = hash ? lookup.find(combine(hash, content_hash(nullptr, 0))) : lookup.end();
++	return itr != lookup.end() && entries[itr->second].file.type == PackedType ? hash : 0;
++}
++
++void TextureReplacer::set_content(const PageRect &rect, uint32_t base, uint64_t hash)
++{
++	base &= NumBlocks - 1;
++	uint32_t id = ++last_id;
++	contents[base] = { hash, id };
++	for (uint32_t y = 0; y < rect.page_height; y++)
++		for (uint32_t x = 0; x < rect.page_width; x++)
++			for (uint32_t b = 0; b < 32; b++)
++				if ((rect.block_mask & (1u << b)) != 0)
++					owners[((rect.base_page + y * rect.page_stride + x) * 32 + b) & (NumBlocks - 1)] = { base, id };
++}
++
++void TextureReplacer::load_palette(uint32_t cbp, uint32_t csa, bool entries_256, bool supported)
++{
++	uint64_t hash = supported ? uploaded_at(cbp) : 0;
++	if (entries_256)
++		std::fill(std::begin(palettes), std::end(palettes), csa == 0 ? hash : 0);
++	else
++		palettes[csa & 15] = hash;
++}
++
++Vulkan::ImageHandle TextureReplacer::find(Vulkan::Device &device, const Request &request)
++{
++	uint64_t texture = uploaded_at(request.tbp0);
++	if (!texture)
++		return {};
++
++	uint64_t palette = content_hash(nullptr, 0);
++	uint32_t type;
++	switch (request.psm)
++	{
++	case PSMCT32:
++		type = 0;
++		break;
++	case PSMCT24:
++		type = 1;
++		break;
++	case PSMT8:
++		type = 3;
++		palette = palettes[0] == palettes[15] ? palettes[0] : 0;
++		break;
++	case PSMT4:
++		type = 4;
++		palette = palettes[request.csa & 15];
++		break;
++	default:
++		return {};
++	}
++	if (!palette)
++		return {};
++
++	auto itr = lookup.find(combine(texture, palette));
++	if (itr == lookup.end())
++		return {};
++	auto &entry = entries[itr->second];
++	bool unpacked = entry.file.type == PackedType && type <= 1;
++	if ((entry.file.type != type && !unpacked) || entry.file.width != request.width || entry.file.height != request.height)
++		return {};
++	if (entry.image)
++		return entry.image;
++
++	std::lock_guard<std::mutex> holder{lock};
++	if (entry.state == State::OnDisk)
++	{
++		entry.state = State::Loading;
++		queue.push_back(itr->second);
++		cond.notify_one();
++	}
++	else if (entry.state == State::Read)
++	{
++		entry.image = create_image(device, entry);
++		entry.state = entry.image ? State::Ready : State::Failed;
++		entry.data = {};
++	}
++	return entry.image;
++}
++
++void TextureReplacer::set_skipped_levels(uint32_t levels)
++{
++	if (levels == skipped_levels)
++		return;
++	std::lock_guard<std::mutex> holder{lock};
++	skipped_levels = levels;
++	for (auto &entry : entries)
++	{
++		if (entry.state == State::Ready)
++		{
++			entry.image.reset();
++			entry.state = State::OnDisk;
++		}
++	}
++}
++
++Vulkan::ImageHandle TextureReplacer::create_image(Vulkan::Device &device, const Entry &entry) const
++{
++	uint32_t width = uint32_t(entry.file.width) * entry.file.scale;
++	uint32_t height = uint32_t(entry.file.height) * entry.file.scale;
++	uint32_t skip = std::min<uint32_t>(skipped_levels, entry.file.levels - 1u);
++	size_t offset = 0;
++	auto level_size = [&]() { return size_t((width + 3) / 4) * ((height + 3) / 4) * 16; };
++	for (uint32_t i = 0; i < skip; i++)
++	{
++		offset += level_size();
++		width = std::max(1u, width >> 1);
++		height = std::max(1u, height >> 1);
++	}
++	if (offset + level_size() > entry.data.size())
++		return {};
++
++	// The PS2 picks no smaller version for these, so only one is needed.
++	auto info = Vulkan::ImageCreateInfo::immutable_2d_image(width, height, VK_FORMAT_BC7_UNORM_BLOCK);
++	Vulkan::ImageInitialData initial = { entry.data.data() + offset, 0, 0 };
++	return device.create_image(info, &initial);
++}
++
++void TextureReplacer::read_loop()
++{
++	std::unique_lock<std::mutex> holder{lock};
++	for (;;)
++	{
++		cond.wait(holder, [this]() { return stop || !queue.empty(); });
++		if (stop)
++			return;
++		uint32_t index = queue.back();
++		queue.pop_back();
++		auto where = entries[index].file;
++		holder.unlock();
++
++		std::vector<uint8_t> data(where.size);
++#ifdef _WIN32
++		bool ok = _fseeki64(file, int64_t(where.offset), SEEK_SET) == 0;
++#else
++		bool ok = fseeko(file, off_t(where.offset), SEEK_SET) == 0;
++#endif
++		ok = ok && fread(data.data(), 1, data.size(), file) == data.size();
++
++		holder.lock();
++		entries[index].data = std::move(data);
++		entries[index].state = ok ? State::Read : State::Failed;
++	}
++}
++}
+diff --git a/gs/texture_replacer.hpp b/gs/texture_replacer.hpp
+new file mode 100644
+index 0000000..8274585
+--- /dev/null
++++ b/gs/texture_replacer.hpp
+@@ -0,0 +1,100 @@
++// Draws with larger versions of the game's textures, taken from a texture pack.
++#pragma once
++
++#include "device.hpp"
++#include "page_tracker.hpp"
++#include <condition_variable>
++#include <mutex>
++#include <stdio.h>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++namespace ParallelGS
++{
++// A texture is recognised by what the game uploaded to the memory it is in, so this follows every write to VRAM.
++class TextureReplacer
++{
++public:
++	~TextureReplacer();
++	bool open(const std::string &path);
++	bool is_open() const { return file != nullptr; }
++
++	static uint64_t content_hash(const void *data, size_t size);
++
++	// Something wrote to these blocks.
++	void clear(const PageRect &rect);
++	// These blocks now hold exactly this upload, which starts at block base.
++	void upload(const PageRect &rect, uint32_t base, const void *data, size_t size);
++	// The game drew a picture of the pack there, from its packed version.
++	void unpacked(const PageRect &rect, uint32_t base, uint64_t hash);
++	// What was uploaded there if that is a packed picture, or 0. Those have an index for each 2x2 pixels.
++	uint64_t packed_picture_at(uint32_t base) const;
++	uint64_t uploaded_at(uint32_t base) const { return contents[base & (NumBlocks - 1)].hash; }
++
++	// The palettes in the CLUT, for each group of 16 colours.
++	void load_palette(uint32_t cbp, uint32_t csa, bool entries_256, bool supported);
++
++	struct Request
++	{
++		uint32_t tbp0, width, height, psm, csa;
++	};
++	// Null if there is none, or if it is not loaded yet.
++	Vulkan::ImageHandle find(Vulkan::Device &device, const Request &request);
++
++	// How many of the largest versions to leave out.
++	void set_skipped_levels(uint32_t levels);
++
++private:
++	static constexpr uint32_t NumBlocks = 16384;
++
++	struct Content
++	{
++		uint64_t hash;
++		uint32_t id;
++	};
++	struct Owner
++	{
++		uint32_t base, id;
++	};
++	std::vector<Content> contents = std::vector<Content>(NumBlocks);
++	std::vector<Owner> owners = std::vector<Owner>(NumBlocks);
++	uint32_t last_id = 0;
++	void set_content(const PageRect &rect, uint32_t base, uint64_t hash);
++	uint64_t palettes[16] = {};
++
++	struct FileEntry
++	{
++		uint32_t key[4];
++		uint16_t width, height, scale, levels;
++		uint64_t offset;
++		uint32_t size, type;
++	};
++	static_assert(sizeof(FileEntry) == 40, "unexpected file layout");
++
++	enum class State
++	{
++		OnDisk, Loading, Read, Ready, Failed
++	};
++	struct Entry
++	{
++		FileEntry file;
++		State state;
++		std::vector<uint8_t> data;
++		Vulkan::ImageHandle image;
++	};
++	std::vector<Entry> entries;
++	std::unordered_map<uint64_t, uint32_t> lookup;
++	uint32_t skipped_levels = 0;
++
++	FILE *file = nullptr;
++	std::thread thread;
++	std::mutex lock;
++	std::condition_variable cond;
++	std::vector<uint32_t> queue;
++	bool stop = false;
++	void read_loop();
++	Vulkan::ImageHandle create_image(Vulkan::Device &device, const Entry &entry) const;
++};
++}

@@ -1,0 +1,5 @@
+# What git and the compiler get must be the same on every computer
+* text=auto
+*.patch -text
+*.sh text eol=lf
+*.cmd text eol=crlf
