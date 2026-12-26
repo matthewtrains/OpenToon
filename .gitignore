@@ -20,3 +20,6 @@ SL[A-Z][A-Z]_*
 imgui.ini
 
 /dist/
+
+# Where a test window was left
+/dev/window.ini

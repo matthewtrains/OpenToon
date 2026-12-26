@@ -143,9 +143,16 @@ function walk(s, limit) {
 // --- code pointers in data and lui/addiu pairs: accepted when they land on a plausible start ---
 const plausible = a => { // previous instruction slot ends a function, or is padding
   if (!inText(a) || !valid(W(a)) || W(a) === 0) return false;
+  if ((W(a) & 0xffff8000) >>> 0 === 0x27bd8000) return true; // opens a stack frame; a leftover of the compiler may come before it
   let p = a - 4; while (p > textStart && W(p) === 0) p -= 4;
   const e = q => { const w = W(q); return w === 0x03e00008 || (w >>> 26) === 2 || isUncond(w) || w === 0x42000018 || (w & 0xfc1fffff) === 8; };
-  return e(p) || e(p - 4) || seeds.has(a);
+  if (e(p) || e(p - 4) || seeds.has(a)) return true;
+  // Unreachable leftovers of the compiler, each one instruction and a nop, may stand between the two functions.
+  for (let q = a - 8, k = 0; k < 64 && q > textStart + 8 && !(a & 7) && W(q + 4) === 0; q -= 8, k++) {
+    const w = W(q); if (isB(w) || (w >>> 26) === 2 || (w >>> 26) === 3 || (w >>> 26 === 0 && (w & 0x3e) === 8)) break;
+    if (e(q - 4) || e(q - 8)) return true;
+  }
+  return false;
 };
 const ptrs = new Map();
 eachData(a => { const x = W(a); if (plausible(x)) ptrs.set(x, 'data'); });

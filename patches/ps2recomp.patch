@@ -117,6 +117,66 @@ index 0000000..882456a
 +        return true;
 +    }
 +}
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index 4d4feff..d643c97 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -550,11 +550,28 @@ namespace ps2x::iop::detail
+         Core &core = m_cores[coreIndex];
+         core.inputLeft.fill(0);
+         core.inputRight.fill(0);
++        constexpr uint32_t kBlockBytes = kAdmaBlockFrames * 4u;
++        const uint32_t base = 0x2000u + coreIndex * 0x400u + core.admaHalf * 0x100u;
++        core.admaHalf ^= 1u;
+         if ((core.admas & (1u << coreIndex)) == 0u || !core.adma.active)
++        {
++            // The core plays its input area all the time, also when no AutoDMA fills it. FMOD 3 writes its own mix there
++            // and takes its timing (volume fades included) from the IRQ address in that area.
++            if (core.inputFromDma[core.admaHalf ^ 1u])
++            {
++                // Left over from an AutoDMA that ended: play it once only.
++                core.inputFromDma[core.admaHalf ^ 1u] = false;
++                std::memset(&m_ram[base], 0, kBlockBytes / 2u);
++                std::memset(&m_ram[base + 0x200u], 0, kBlockBytes / 2u);
++            }
++            std::memcpy(core.inputLeft.data(), &m_ram[base], kBlockBytes / 2u);
++            std::memcpy(core.inputRight.data(), &m_ram[base + 0x200u], kBlockBytes / 2u);
++            checkIrqAll(base, 0x100u);
++            checkIrqAll(base + 0x200u, 0x100u);
+             return;
++        }
+ 
+         // Each block is 256 left samples followed by 256 right samples.
+-        constexpr uint32_t kBlockBytes = kAdmaBlockFrames * 4u;
+         const uint32_t bytes = std::min(core.adma.remaining, kBlockBytes);
+         const uint32_t address = core.adma.address;
+         const auto copy = [&](uint32_t offset, std::array<int16_t, kAdmaBlockFrames> &target)
+@@ -567,12 +584,11 @@ namespace ps2x::iop::detail
+         copy(kBlockBytes / 2u, core.inputRight);
+ 
+         // Mirror the block into the core's input area so IRQ addresses there fire like on hardware.
+-        const uint32_t base = 0x2000u + coreIndex * 0x400u + core.admaHalf * 0x100u;
++        core.inputFromDma[core.admaHalf ^ 1u] = true;
+         std::memcpy(&m_ram[base], core.inputLeft.data(), kBlockBytes / 2u);
+         std::memcpy(&m_ram[base + 0x200u], core.inputRight.data(), kBlockBytes / 2u);
+         checkIrqAll(base, 0x100u);
+         checkIrqAll(base + 0x200u, 0x100u);
+-        core.admaHalf ^= 1u;
+ 
+         core.adma.address += bytes;
+         core.adma.remaining -= bytes;
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+index 7a79c9f..e2fb071 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.h
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h
+@@ -122,6 +122,7 @@ namespace ps2x::iop::detail
+             std::array<int16_t, kAdmaBlockFrames> inputLeft{};
+             std::array<int16_t, kAdmaBlockFrames> inputRight{};
+             uint32_t admaHalf = 0u;
++            std::array<bool, 2> inputFromDma{}; // which halves of the input area AutoDMA filled
+         };
+ 
+         [[nodiscard]] uint16_t readCore(uint32_t core, uint32_t reg);
 diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
 index 8589e09..7568d52 100644
 --- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
@@ -1474,10 +1534,10 @@ index 0000000..d9e402e
 +#endif
 diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
 new file mode 100644
-index 0000000..d8c99d3
+index 0000000..07bbbf1
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_settings.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,67 @@
 +#ifndef PS2_HOST_SETTINGS_H
 +#define PS2_HOST_SETTINGS_H
 +
@@ -1504,6 +1564,19 @@ index 0000000..d8c99d3
 +// Loaded on first use. A missing file is written with the defaults.
 +HostSettings &hostSettings();
 +void saveHostSettings();
++
++// Where the player left the window, kept in window.ini next to the settings. It counts only as long as the
++// window and monitor settings are the ones it was saved under.
++struct HostWindowPlace
++{
++    int x = 0;
++    int y = 0;
++    int width = 0;
++    int height = 0;
++    bool operator==(const HostWindowPlace &) const = default;
++};
++bool loadHostWindowPlace(HostWindowPlace &place);
++void saveHostWindowPlace(const HostWindowPlace &place);
 +
 +// The same for any settings file, for a launcher. Loading a file that does not exist gives the defaults.
 +HostSettings loadHostSettings(const std::filesystem::path &file);
@@ -1534,15 +1607,16 @@ index 0000000..d8c99d3
 +#endif
 diff --git a/ps2xRuntime/include/runtime/host_window_title.h b/ps2xRuntime/include/runtime/host_window_title.h
 new file mode 100644
-index 0000000..675fc39
+index 0000000..aec8208
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_window_title.h
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,8 @@
 +#ifndef PS2_HOST_WINDOW_TITLE_H
 +#define PS2_HOST_WINDOW_TITLE_H
 +
 +// The name shown in the window title before the frame rate. A game's override sets its own name.
 +void setHostWindowTitle(const char *title);
++const char *hostWindowTitle();
 +
 +#endif
 diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
@@ -2397,10 +2471,19 @@ index b9551a3..2c5c297 100644
  
      void scePad2GetButtonProfile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
-index 21b7659..1b548ad 100644
+index 21b7659..110c0f3 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
-@@ -24,31 +24,7 @@ namespace ps2_stubs
+@@ -4,6 +4,8 @@
+ #include "../../ps2_iop_transport.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/ee_scheduler.h"
++#include <cstdio>
++#include <cstdlib>
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -24,31 +26,7 @@ namespace ps2_stubs
  
      void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -2433,6 +2516,23 @@ index 21b7659..1b548ad 100644
      }
  
      namespace
+@@ -243,6 +221,16 @@ namespace ps2_stubs
+                 return false;
+             registered = handler->second;
+         }
++        // PS2X_TRACE_SIF=1: the commands that IOP modules and the game send each other
++        static const bool trace = std::getenv("PS2X_TRACE_SIF") != nullptr;
++        if (trace)
++        {
++            const uint32_t *words = static_cast<const uint32_t *>(packet);
++            std::fprintf(stderr, "[sif] IOP->EE cid %x handler %x size %zu:", commandId, registered.function, packetSize);
++            for (size_t i = 3u; i < packetSize / 4u && i < 14u; ++i)
++                std::fprintf(stderr, " %x", words[i]);
++            std::fprintf(stderr, "%s\n", runtime->hasFunction(registered.function) ? "" : " (not a known function)");
++        }
+ 
+         if (!runtime->hasFunction(registered.function))
+             return false;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Common.h b/ps2xRuntime/src/lib/Kernel/Syscalls/Common.h
 index c0b13bf..ac13b71 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/Common.h
@@ -2529,19 +2629,22 @@ index d6b7549..7da6946 100644
  
  static constexpr uint32_t kSifRpcModeNowait = 0x01;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..2b10436 100644
+index 07fcd29..9fe6e4e 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-@@ -1,5 +1,8 @@
+@@ -1,6 +1,11 @@
  #include "Common.h"
  #include "RPC.h"
 +#include <array>
 +#include <cstring>
 +#include <vector>
  #include "../../ps2_iop_transport.h"
++#include <cstdio>
++#include <cstdlib>
  
  namespace ps2_syscalls
-@@ -968,35 +971,68 @@ namespace ps2_syscalls
+ {
+@@ -968,35 +973,80 @@ namespace ps2_syscalls
          SifCallRpc(rdram, ctx, runtime);
      }
  
@@ -2553,12 +2656,6 @@ index 07fcd29..2b10436 100644
 -        uint32_t packetAddr = getRegU32(ctx, 5);
 -        uint32_t packetSize = getRegU32(ctx, 6);
 -        uint32_t srcExtra = getRegU32(ctx, 7);
--
--        uint32_t sp = getRegU32(ctx, 29);
--        uint32_t destExtra = 0;
--        uint32_t sizeExtra = 0;
--        readStackU32(rdram, sp, 0x10, destExtra);
--        readStackU32(rdram, sp, 0x14, sizeExtra);
 +        constexpr uint32_t kHeaderSize = 16u;
 +        constexpr uint32_t kMaxPacketSize = 112u;
 +        const uint32_t commandId = getRegU32(ctx, 4);
@@ -2580,15 +2677,18 @@ index 07fcd29..2b10436 100644
 +            return true;
 +        };
  
--        if (sizeExtra > 0 && srcExtra && destExtra)
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t destExtra = 0;
+-        uint32_t sizeExtra = 0;
+-        readStackU32(rdram, sp, 0x10, destExtra);
+-        readStackU32(rdram, sp, 0x14, sizeExtra);
 +        std::array<uint8_t, kMaxPacketSize> packet{};
 +        if (!runtime || packetAddress == 0u || packetSize < kHeaderSize || packetSize > kMaxPacketSize ||
 +            !readGuest(packetAddress, packet.data(), packetSize))
-         {
--            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
++        {
 +            setReturnS32(ctx, 0);
 +            return;
-         }
++        }
 +        if (extraSize != 0u)
 +        {
 +            if (!runtime->isIopMemoryRange(extraDestination, extraSize))
@@ -2604,10 +2704,24 @@ index 07fcd29..2b10436 100644
 +                return;
 +            }
 +        }
-+
+ 
+-        if (sizeExtra > 0 && srcExtra && destExtra)
 +        const uint32_t header[3] = {packetSize | (extraSize << 8u), extraDestination, commandId};
 +        std::memcpy(packet.data(), header, sizeof(header));
 +        const bool handled = runtime->sendIopCommand(rdram, commandId, packet.data(), packetSize);
++        static const bool trace = std::getenv("PS2X_TRACE_SIF") != nullptr;
++        if (trace)
+         {
+-            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
++            std::fprintf(stderr, "[sif] EE->IOP cid %x size %u extra %u to %x:", commandId, packetSize, extraSize, extraDestination);
++            for (uint32_t i = 12u; i + 4u <= packetSize && i < 56u; i += 4u)
++            {
++                uint32_t word = 0u;
++                std::memcpy(&word, packet.data() + i, 4u);
++                std::fprintf(stderr, " %x", word);
++            }
++            std::fprintf(stderr, "%s\n", handled ? "" : " (no handler)");
+         }
  
          static int logCount = 0;
          if (logCount < 5)
@@ -3730,11 +3844,12 @@ index 0000000..92c69c1
 +#endif
 diff --git a/ps2xRuntime/src/lib/host_boot_logo.cpp b/ps2xRuntime/src/lib/host_boot_logo.cpp
 new file mode 100644
-index 0000000..fec3eea
+index 0000000..3433c82
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_boot_logo.cpp
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,121 @@
 +#include "runtime/host_boot_logo.h"
++#include "runtime/host_window_title.h"
 +
 +#include "raylib.h"
 +
@@ -3784,6 +3899,8 @@ index 0000000..fec3eea
 +        return;
 +    static Font font{};
 +    static bool ownFont = false;
++    static Font nameFont{};
++    static bool ownNameFont = false;
 +    const float height = static_cast<float>(GetScreenHeight());
 +    const float width = static_cast<float>(GetScreenWidth());
 +    const double now = GetTime();
@@ -3794,12 +3911,18 @@ index 0000000..fec3eea
 +        ownFont = FileExists(kFont);
 +        font = ownFont ? LoadFontEx(kFont, static_cast<int>(height * 0.16f), nullptr, 0) : GetFontDefault();
 +        SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
++        constexpr const char *kNameFont = "C:/Windows/Fonts/seguisb.ttf";
++        ownNameFont = FileExists(kNameFont);
++        nameFont = ownNameFont ? LoadFontEx(kNameFont, static_cast<int>(height * 0.05f), nullptr, 0) : GetFontDefault();
++        SetTextureFilter(nameFont.texture, TEXTURE_FILTER_BILINEAR);
 +    }
 +    const float leaving = g_pictureTime < 0.0 ? 0.0f : static_cast<float>(now - g_pictureTime) / kFadeOut;
 +    if (leaving >= 1.0f)
 +    {
 +        if (ownFont)
 +            UnloadFont(font);
++        if (ownNameFont)
++            UnloadFont(nameFont);
 +        g_finished = true;
 +        return;
 +    }
@@ -3832,13 +3955,26 @@ index 0000000..fec3eea
 +    const Color bright = Fade(kOrange, shown);
 +    DrawRectangleGradientEx({lineLeft + from * length, lineTop, (middle - from) * length, thick}, clear, clear, bright, bright);
 +    DrawRectangleGradientEx({lineLeft + middle * length, lineTop, (to - middle) * length, thick}, bright, bright, clear, clear);
++
++    // The game that is starting, a moment after the logo
++    const char *name = hostWindowTitle();
++    float nameSize = height * 0.045f;
++    const float nameSpacing = ownNameFont ? 0.0f : nameSize * 0.08f;
++    Vector2 nameArea = MeasureTextEx(nameFont, name, nameSize, nameSpacing);
++    if (nameArea.x > width * 0.86f)
++    {
++        nameSize *= width * 0.86f / nameArea.x;
++        nameArea = MeasureTextEx(nameFont, name, nameSize, nameSpacing);
++    }
++    const float nameIn = std::clamp((time - 0.35f) / kFadeIn, 0.0f, 1.0f) * (1.0f - leaving);
++    DrawTextEx(nameFont, name, {(width - nameArea.x) * 0.5f, lineTop + height * 0.035f}, nameSize, nameSpacing, Fade(WHITE, 0.8f * nameIn));
 +}
 diff --git a/ps2xRuntime/src/lib/host_settings.cpp b/ps2xRuntime/src/lib/host_settings.cpp
 new file mode 100644
-index 0000000..a62cd28
+index 0000000..9cc4429
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_settings.cpp
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,207 @@
 +#include "runtime/host_settings.h"
 +
 +#include <algorithm>
@@ -3979,6 +4115,31 @@ index 0000000..a62cd28
 +void saveHostSettings()
 +{
 +    saveHostSettings(settingsPath(), hostSettings());
++}
++
++bool loadHostWindowPlace(HostWindowPlace &place)
++{
++    std::ifstream file(settingsPath().parent_path() / "window.ini");
++    int width = 0;
++    int height = 0;
++    int monitor = 0;
++    HostWindowPlace found;
++    if (!(file >> found.x >> found.y >> found.width >> found.height >> width >> height >> monitor))
++        return false;
++    const HostSettings &settings = hostSettings();
++    if (width != settings.windowWidth || height != settings.windowHeight || monitor != settings.monitor ||
++        found.width < 320 || found.height < 224 || found.width > 16384 || found.height > 16384)
++        return false;
++    place = found;
++    return true;
++}
++
++void saveHostWindowPlace(const HostWindowPlace &place)
++{
++    const HostSettings &settings = hostSettings();
++    std::ofstream file(settingsPath().parent_path() / "window.ini");
++    file << place.x << " " << place.y << " " << place.width << " " << place.height << " "
++         << settings.windowWidth << " " << settings.windowHeight << " " << settings.monitor << "\n";
 +}
 +
 +float hostAspectRatio()
@@ -4836,7 +4997,7 @@ index 0000000..dc5aa7f
 +
 +#endif
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..5760eda 100644
+index e60e0ba..0ebe15b 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,6 +7,12 @@
@@ -4921,7 +5082,7 @@ index e60e0ba..5760eda 100644
              return defaults;
          }();
  
-@@ -375,6 +395,99 @@ namespace
+@@ -375,6 +395,104 @@ namespace
          }
          return out;
      }
@@ -4981,6 +5142,11 @@ index e60e0ba..5760eda 100644
 +    g_windowTitle = title;
 +}
 +
++const char *hostWindowTitle()
++{
++    return g_windowTitle.c_str();
++}
++
 +namespace
 +{
 +    // Shows the frames per second the game itself draws (it points the display at a new buffer for each) and,
@@ -5021,7 +5187,7 @@ index e60e0ba..5760eda 100644
  }
  
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
-@@ -439,6 +552,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -439,6 +557,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
              }
          }
      }
@@ -5056,7 +5222,7 @@ index e60e0ba..5760eda 100644
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
-@@ -551,6 +692,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -551,6 +697,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      UpdateTexture(tex, s_uploadBuffer.data());
@@ -5064,7 +5230,7 @@ index e60e0ba..5760eda 100644
      outWidth = width;
      outHeight = height;
      s_hasUploadedFrame = true;
-@@ -569,7 +711,6 @@ PS2Runtime::PS2Runtime()
+@@ -569,7 +716,6 @@ PS2Runtime::PS2Runtime()
  
      // R0 is always zero in MIPS
      m_cpuContext.r[0] = _mm_set1_epi32(0);
@@ -5072,7 +5238,7 @@ index e60e0ba..5760eda 100644
      m_cpuContext.vu0_q = 1.0f;
      m_cpuContext.vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
  
-@@ -704,6 +845,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
+@@ -704,6 +850,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
      return m_iopSubsystem->debugSnapshot();
  }
  
@@ -5118,7 +5284,7 @@ index e60e0ba..5760eda 100644
  uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
  {
      return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
-@@ -763,6 +943,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -763,6 +948,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -5126,7 +5292,7 @@ index e60e0ba..5760eda 100644
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
-@@ -781,6 +962,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -781,6 +967,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -5134,11 +5300,65 @@ index e60e0ba..5760eda 100644
                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, top, itop, 65536);
-@@ -797,6 +979,44 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -797,6 +984,98 @@ bool PS2Runtime::syncCoreSubsystems()
      return true;
  }
  
 +#if !defined(PLATFORM_VITA)
++static HostWindowPlace g_windowPlace;
++
++static bool windowPlaceIsForced()
++{
++    return std::getenv("PS2X_WINDOW") || std::getenv("PS2X_MONITOR");
++}
++
++// Puts the window back where the player left it, if its title bar can be reached there.
++static bool restoreWindowPlace()
++{
++    HostWindowPlace place;
++    if (windowPlaceIsForced() || !loadHostWindowPlace(place))
++        return false;
++    const int middle = place.x + place.width / 2;
++    for (int i = 0; i < GetMonitorCount(); ++i)
++    {
++        const Vector2 origin = GetMonitorPosition(i);
++        const int left = static_cast<int>(origin.x);
++        const int top = static_cast<int>(origin.y);
++        if (middle < left || middle >= left + GetMonitorWidth(i) || place.y < top || place.y >= top + GetMonitorHeight(i) - 50)
++            continue;
++        // Twice, since moving to a monitor with another scale can change the size.
++        for (int pass = 0; pass < 2; ++pass)
++        {
++            SetWindowPosition(place.x, place.y);
++            SetWindowSize(place.width, place.height);
++        }
++        g_windowPlace = place;
++        return true;
++    }
++    return false;
++}
++
++// Called for every picture; writes only when the window has come to rest somewhere else.
++static void rememberWindowPlace()
++{
++    static HostWindowPlace last;
++    static int still = 0;
++    if (windowPlaceIsForced() || IsWindowFullscreen() || IsWindowMinimized() || IsWindowMaximized() ||
++        IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
++    {
++        still = 0;
++        return;
++    }
++    const Vector2 position = GetWindowPosition();
++    const HostWindowPlace now{static_cast<int>(position.x), static_cast<int>(position.y), GetScreenWidth(), GetScreenHeight()};
++    still = now == last ? still + 1 : 0;
++    last = now;
++    if (still != 30 || now == g_windowPlace)
++        return;
++    g_windowPlace = now;
++    saveHostWindowPlace(now);
++}
++
 +// Applies the window settings; PS2X_WINDOW=<width>x<height> and PS2X_MONITOR=<n> replace them for test runs.
 +static void placeHostWindow()
 +{
@@ -5179,12 +5399,13 @@ index e60e0ba..5760eda 100644
  bool PS2Runtime::initialize(const char *title)
  {
      try
-@@ -817,10 +1037,17 @@ bool PS2Runtime::initialize(const char *title)
+@@ -817,10 +1096,18 @@ bool PS2Runtime::initialize(const char *title)
  #else
          SetConfigFlags(FLAG_WINDOW_RESIZABLE);
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
 +        g_windowTitle = title ? title : "";
-+        placeHostWindow();
++        if (!restoreWindowPlace())
++            placeHostWindow();
 +        if (hostSettings().fullscreen)
 +            ToggleBorderlessWindowed();
          InitAudioDevice();
@@ -5197,7 +5418,7 @@ index e60e0ba..5760eda 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1093,6 +1320,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1093,6 +1380,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                                        elfCrc32,
                                        elfCrc32Valid);
  
@@ -5211,7 +5432,7 @@ index e60e0ba..5760eda 100644
      RUNTIME_LOG("ELF file loaded successfully. Entry point: 0x" << std::hex << m_cpuContext.pc << std::dec);
      return true;
  }
-@@ -1127,7 +1361,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+@@ -1127,7 +1421,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
      }
      if (normalized.mcRoot.empty())
      {
@@ -5220,7 +5441,7 @@ index e60e0ba..5760eda 100644
      }
  
      runtimeIoPaths() = normalized;
-@@ -1146,7 +1380,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1146,7 +1440,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
      {
          paths.hostRoot = paths.elfDirectory;
          paths.cdRoot = paths.elfDirectory;
@@ -5229,7 +5450,7 @@ index e60e0ba..5760eda 100644
      }
  
      setIoPaths(paths);
-@@ -1447,6 +1681,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1447,6 +1741,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      // this charge bounds straight-line call chains that have no local loop.
      if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
      {
@@ -5237,7 +5458,7 @@ index e60e0ba..5760eda 100644
          return false;
      }
  
-@@ -1458,6 +1693,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1458,6 +1753,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          }
  
          ctx->pc = targetPc;
@@ -5245,7 +5466,7 @@ index e60e0ba..5760eda 100644
          return false;
      }
  
-@@ -1485,6 +1721,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1781,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -5253,7 +5474,7 @@ index e60e0ba..5760eda 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,7 +1729,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,7 +1789,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -5264,7 +5485,7 @@ index e60e0ba..5760eda 100644
      {
          ctx->pc = fallthroughPc;
      }
-@@ -1574,9 +1813,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+@@ -1574,9 +1873,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
  
  void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
  {
@@ -5290,7 +5511,7 @@ index e60e0ba..5760eda 100644
      }
  }
  
-@@ -1902,6 +2155,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
+@@ -1902,6 +2215,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
          normalizedBase = (m_guestHeapSuggestedBase != 0u) ? m_guestHeapSuggestedBase : kGuestHeapDefaultBase;
      }
      m_guestHeapSuggestedBase = normalizedBase;
@@ -5303,7 +5524,7 @@ index e60e0ba..5760eda 100644
      resetGuestHeapLocked(normalizedBase, guestLimit);
  }
  
-@@ -2061,6 +2320,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
+@@ -2061,6 +2380,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
  uint32_t PS2Runtime::guestHeapLimit() const
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
@@ -5314,7 +5535,7 @@ index e60e0ba..5760eda 100644
      return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
  }
  
-@@ -2315,9 +2578,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2315,9 +2638,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
      m_eeScheduler->postEvent(event);
  }
  
@@ -5337,7 +5558,7 @@ index e60e0ba..5760eda 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2470,6 +2745,20 @@ void PS2Runtime::run()
+@@ -2470,6 +2805,20 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -5358,7 +5579,7 @@ index e60e0ba..5760eda 100644
      // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
      // drawing on the game thread.
      {
-@@ -2485,6 +2774,8 @@ void PS2Runtime::run()
+@@ -2485,6 +2834,8 @@ void PS2Runtime::run()
  
      std::thread gameThread([&]()
                             {
@@ -5367,7 +5588,7 @@ index e60e0ba..5760eda 100644
          ThreadNaming::SetCurrentThreadName("GameThread");
          try
          {
-@@ -2502,6 +2793,7 @@ void PS2Runtime::run()
+@@ -2502,6 +2853,7 @@ void PS2Runtime::run()
          {
              std::cerr << "Error during program execution: unknown exception" << std::endl;
          }
@@ -5375,7 +5596,7 @@ index e60e0ba..5760eda 100644
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
-@@ -2541,6 +2833,8 @@ void PS2Runtime::run()
+@@ -2541,6 +2893,8 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5384,7 +5605,7 @@ index e60e0ba..5760eda 100644
          UploadFrame(frameTex, this, presentWidth, presentHeight);
  
          BeginDrawing();
-@@ -2549,23 +2843,89 @@ void PS2Runtime::run()
+@@ -2549,23 +2903,90 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -5393,6 +5614,7 @@ index e60e0ba..5760eda 100644
 -        const float dstHeight = srcHeight * scale;
 -        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
 +        setHostWindowShape(GetScreenWidth(), GetScreenHeight());
++        rememberWindowPlace();
 +        Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
 +        float aspect = hostAspectRatio();
 +        if (HostPicture picture; hostPicture(picture))

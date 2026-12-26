@@ -1,0 +1,13 @@
+// node match.js <elf A> <functions A.csv> <elf B> <functions B.csv> [out.json]: finds the functions of A in B by their code, addresses left out.
+// Unique matches first, then neighbours and callees of what matched, down to code that is only similar.
+const fs=require('fs');const [,,ea,ca,eb,cb,out]=process.argv;
+function load(elf,csv){const f=fs.readFileSync(elf),po=f.readUInt32LE(28),off=f.readUInt32LE(po+4),va=f.readUInt32LE(po+8);const fn=fs.readFileSync(csv,'utf8').split('\n').slice(1).filter(Boolean).map(l=>{const x=l.split(',');return{s:+x[1],e:+x[2]}}).filter(x=>x.e>x.s);
+ const at=new Map();for(const x of fn){x.w=[];x.c=[];for(let a=x.s;a<x.e;a+=4)x.w.push(f.readUInt32LE(a-va+off));while(x.w.length&&!x.w[x.w.length-1])x.w.pop();x.m=x.w.map((w,i)=>{const o=w>>>26;if(o===3||o===2){x.c.push([i,((w&0x3ffffff)<<2)>>>0]);return o<<26>>>0}if(o===15||o===9||o===13||o>=32&&((w>>>21&31)!==29)&&(w>>>21&31)!==0&&o!==0)return o===9&&(w>>>21&31)===29?w:(w&0xffff0000)>>>0;return w});x.k=x.m.join();at.set(x.s,x)}return{fn,at}}
+const A=load(ea,ca),B=load(eb,cb),m=new Map(),r=new Map();const group=l=>{const g=new Map();for(const x of l){if(x.w.length<6)continue;(g.get(x.k)||g.set(x.k,[]).get(x.k)).push(x)}return g};
+const ga=group(A.fn),gb=group(B.fn);const add=(a,b,how)=>{if(m.has(a.s)||r.has(b.s))return false;m.set(a.s,[b.s,how]);r.set(b.s,a.s);return true};
+for(const [k,l] of ga){const h=gb.get(k);if(l.length===1&&h&&h.length===1)add(l[0],h[0],'exact')}
+const like=(a,b)=>{const n=Math.max(a.m.length,b.m.length);if(Math.min(a.m.length,b.m.length)/n<0.7)return 0;const c=new Map();for(const w of a.m)c.set(w,(c.get(w)||0)+1);let s=0;for(const w of b.m){const v=c.get(w);if(v){s++;c.set(w,v-1)}}return s/n};
+for(let again=true;again;){again=false;for(const a of A.fn){const t=m.get(a.s);if(!t)continue;const b=B.at.get(t[0]);if(a.c.length===b.c.length)a.c.forEach(([i,c],n)=>{const x=A.at.get(c),y=B.at.get(b.c[n][1]);if(x&&y&&(x.k===y.k?add(x,y,'call'):like(x,y)>0.75&&add(x,y,'like')))again=true})}
+ const ia=new Map(A.fn.map((x,i)=>[x.s,i])),ib=new Map(B.fn.map((x,i)=>[x.s,i]));for(const [a,[b]] of [...m])for(const d of [1,-1]){const x=A.fn[ia.get(a)+d],y=B.fn[ib.get(b)+d];if(x&&y&&(x.k===y.k?add(x,y,'next'):like(x,y)>0.8&&add(x,y,'like')))again=true}}
+const size=l=>l.reduce((n,x)=>n+x.e-x.s,0),how={};for(const [,[,h]] of m)how[h]=(how[h]||0)+1;const same=A.fn.filter(x=>m.has(x.s));
+console.log(`${m.size} of ${A.fn.length} functions (${(size(same)/size(A.fn)*100).toFixed(0)}% of the code) are in B, ${(size(B.fn.filter(x=>r.has(x.s)))/size(B.fn)*100).toFixed(0)}% of B's`,how);if(out)fs.writeFileSync(out,JSON.stringify([...m].map(([a,[b,h]])=>[a,b,h])));

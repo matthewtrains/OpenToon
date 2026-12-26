@@ -1,0 +1,10 @@
+# VU1 programs of Battle for Volcano Island (SLUS-21469): address of the MPG payload in the executable, then the entry points
+# seen in use; "auto" adds everything that looks like an entry point. What is missing here still runs, in the interpreter, and
+# the runtime logs it once ("[VU1] interpreted" or "[VU1] left the translated program").
+2c6868 auto
+2c85c8 auto
+2c9dc8 auto
+2cd998 auto
+2d0768 auto
+2d31a8 auto
+2d37b8 auto

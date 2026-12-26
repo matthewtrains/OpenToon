@@ -172,7 +172,7 @@ process.on('SIGTERM', () => { if (child) child.kill(); process.exit(1); });
     if (iso === '--launcher' && workArg) return await buildLauncher(path.resolve(workArg));
     if (workArg && workArg !== '--art') say(workArg === '--textures' ? '@step 1/3 Checking the disc' : '@step 1/7 Checking the disc and the compiler'); const disc = readDisc(iso), game = findGame(disc); say('@game', game.folder);
     if (workArg === '--art') { const work = path.resolve(artWork); require('./art.js').makeArt(iso, path.join(root, 'games', game.folder), path.join(work, 'art', game.folder), ffmpegProgram(work)); return; }
-    if (game.status !== 'playable') throw new Problem(`${game.title} is recognized, but there is no PC version of it yet.`);
+    if (game.status !== 'playable' && !process.env.OPENTOON_DEV) throw new Problem(`${game.title} is recognized, but there is no PC version of it yet.`);
     if (workArg === '--textures') return await makeTextures(game, path.resolve(artWork));
     if (workArg) await port(game, disc, path.resolve(workArg));
   } catch (e) { say('@error', e instanceof Problem ? e.message : e.stack); process.exitCode = 1; }
