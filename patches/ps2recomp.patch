@@ -2363,6 +2363,25 @@ index 44eaef4..8105950 100644
                                              : std::numeric_limits<uint64_t>::max();
          const bool presentationComplete =
              presentationEnd == std::numeric_limits<uint64_t>::max() ||
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 564d873..0ca302a 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -823,7 +823,13 @@ namespace ps2_stubs
+ 
+                         const size_t entryCount =
+                             std::min(entries.size(), maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
+-                        if (entryCount == 0u || tableAddr == 0u)
++                        if (maxEntries < 0)
++                        {
++                            // Only counts the matches. The name of a directory matches just that directory.
++                            const bool names = !hasWildcard && !queryRel.empty() && parentRel == queryRel;
++                            result = names ? 1 : static_cast<int32_t>(entries.size());
++                        }
++                        else if (entryCount == 0u || tableAddr == 0u)
+                         {
+                             result = static_cast<int32_t>(entryCount);
+                         }
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
 index b9551a3..2c5c297 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
@@ -7487,7 +7506,7 @@ index 4261bfa..8af2ff8 100644
          {
              TestEnv env;
 diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
-index 946ecde..5b9ad4c 100644
+index 946ecde..64be6c1 100644
 --- a/ps2xTest/src/ps2_runtime_io_tests.cpp
 +++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
 @@ -2,6 +2,7 @@
@@ -7551,6 +7570,35 @@ index 946ecde..5b9ad4c 100644
 +        });
 +
          tc.Run("libc fseek sign-extends negative guest offsets", [](TestCase &t)
+         {
+             TestContext test;
+@@ -637,6 +686,28 @@ void register_ps2_runtime_io_tests()
+                      "sceMcGetDir file entries should carry the closed-file attribute");
+         });
+ 
++        tc.Run("sceMcGetDir only counts the matches when the limit is negative", [](TestCase &t)
++        {
++            TestContext test;
++            std::filesystem::create_directories(test.paths.mcRoot / "SAVEDATA");
++            std::ofstream(test.paths.mcRoot / "SAVEDATA" / "game.dat") << "abc";
++
++            const uint32_t nameAddr = GUEST_STRING_AREA_START + 0x700;
++            auto count = [&](const char *name)
++            {
++                writeGuestString(test.rdram.data(), nameAddr, name);
++                clearContext(test.ctx);
++                setRegU32(test.ctx, 6, nameAddr);
++                setRegU32(test.ctx, 8, 0xFFFFFFFFu);
++                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
++                int32_t cmd = 0;
++                return syncMc(test.rdram, &cmd);
++            };
++            t.Equals(count("/SAVEDATA"), 1, "the name of a directory should match that directory");
++            t.Equals(count("/SAVEDATA/*"), 3, "a pattern should count '.', '..', and the file");
++            t.Equals(count("/MISSING"), 0, "a name that does not exist should match nothing");
++        });
++
+         tc.Run("sceMcGetInfo reports formatted and unformatted states", [](TestCase &t)
          {
              TestContext test;
 diff --git a/ps2xTest/src/ps2_runtime_kernel_tests.cpp b/ps2xTest/src/ps2_runtime_kernel_tests.cpp

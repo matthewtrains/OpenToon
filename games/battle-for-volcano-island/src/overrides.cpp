@@ -107,7 +107,8 @@ namespace
         if (ctx->pc == kDrawModel && getRegU32(ctx, 31) == 0x0017c1e0u)
         {
             const uint32_t scale = READ32(getRegU32(ctx, 16) + 12u) + 32u;
-            const float size = 10.0f * std::max(1.0f, hostAspectRatio() / (4.0f / 3.0f));
+            // 12 fills any picture up to 21:9; most of it vanishes from about 15
+            const float size = hostAspectRatio() > 1.34f ? 12.0f : 10.0f;
             WRITE32(scale, std::bit_cast<uint32_t>(size));
             WRITE32(scale + 4u, std::bit_cast<uint32_t>(size));
         }
