@@ -25,6 +25,10 @@ ret0@0x0019f808
 -__kernel_sinf@0x0032fb78
 -memcmp@0x001a6550
 -__divdi3@0x0019fc78
+-atan2@0x0032a7c8
+-pow@0x0032a8e0
+-atan@0x0032ff18
+-fabs@0x00330328
 
 # --- movies: run the library that is on the disc (real callbacks, buffering, end of stream) on the emulated IPU
 -sceMpegCreate@0x0031e6c8

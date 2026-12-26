@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Launcher C CXX)
+project(Launcher C CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
@@ -13,7 +13,7 @@ FetchContent_Declare(rlimgui GIT_REPOSITORY https://github.com/raylib-extras/rlI
 FetchContent_MakeAvailable(raylib imgui rlimgui)
 
 set(runtime ${CMAKE_CURRENT_SOURCE_DIR}/../PS2Recomp/ps2xRuntime)
-add_executable(OpenToon WIN32 main.cpp platform.cpp ${runtime}/src/lib/host_settings.cpp
+add_executable(OpenToon WIN32 main.cpp platform.cpp OpenToon.rc ${runtime}/src/lib/host_settings.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${rlimgui_SOURCE_DIR}/rlImGui.cpp)
 target_include_directories(OpenToon PRIVATE ${runtime}/include ${imgui_SOURCE_DIR} ${rlimgui_SOURCE_DIR})

@@ -1,4 +1,5 @@
 // node update.js --check  : says "@update <version>" if there is a newer release on GitHub.
+//                          "@current" if there is none, and "@unreachable" if GitHub gave no answer.
 // node update.js --install: puts it in place of this copy. "@progress <0..1>", "@error <text>", then "@updated <version>".
 // A release is a zip file made by tools/release.js. Disc images, built games and settings are not part of it and stay as they are.
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), { spawnSync } = require('child_process');
@@ -11,7 +12,7 @@ function newer(a, b) { for (let i = 0; i < Math.max(a.length, b.length); i++) if
 const remove = f => { try { fs.rmSync(f, { recursive: true, force: true }); } catch { } }; // the old program may still be closing
 
 async function release() {
-  const r = await fetch(address, { headers: { 'User-Agent': 'OpenToon-updater', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) }).catch(() => null); if (!r || !r.ok) return null;
+  const r = await fetch(address, { headers: { 'User-Agent': 'OpenToon-updater', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) }).catch(() => null); if (!r || !r.ok) return undefined;
   const found = await r.json(), version = numbers(String(found.tag_name)), own = numbers(fs.readFileSync(path.join(root, 'version.txt'), 'utf8').trim()), file = (found.assets || []).find(a => /^OpenToon.*\.zip$/i.test(a.name));
   return version && own && file && newer(version, own) ? { version: version.join('.'), url: file.browser_download_url, size: file.size, digest: file.digest } : null;
 }
@@ -35,6 +36,6 @@ async function install() {
 (async () => {
   try {
     if (process.argv[2] === '--install') return await install();
-    remove(work); const found = await release(); if (found) say('@update', found.version);
+    remove(work); const found = await release(); say(...(found ? ['@update', found.version] : [found === null ? '@current' : '@unreachable']));
   } catch (e) { say('@error', e instanceof Problem ? e.message : e.stack); process.exitCode = 1; }
 })();

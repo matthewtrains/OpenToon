@@ -1,0 +1,2 @@
+// GLFW takes the icon with this name for the window; Explorer shows the first one
+GLFW_ICON ICON "OpenToon.ico"

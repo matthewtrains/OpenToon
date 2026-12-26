@@ -1539,10 +1539,10 @@ index 0000000..ea66847
 +inline GuestMemoryLayout g_guestMemoryLayout;
 diff --git a/ps2xRuntime/include/runtime/host_boot_logo.h b/ps2xRuntime/include/runtime/host_boot_logo.h
 new file mode 100644
-index 0000000..d9e402e
+index 0000000..2cb4b4f
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_boot_logo.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +#ifndef PS2_HOST_BOOT_LOGO_H
 +#define PS2_HOST_BOOT_LOGO_H
 +
@@ -1553,6 +1553,8 @@ index 0000000..d9e402e
 +void bootLogoSeesPicture(const std::vector<uint8_t> &rgba, uint32_t width, uint32_t height);
 +// Draws over the game's picture; does nothing once the logo has faded out. Between BeginDrawing() and EndDrawing().
 +void drawBootLogo();
++// What the game is doing, as a small line under its name. From any thread; the text has to stay, like a literal does.
++void setBootStatus(const char *text);
 +
 +#endif
 diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
@@ -2444,10 +2446,15 @@ index 44eaef4..8105950 100644
          const bool presentationComplete =
              presentationEnd == std::numeric_limits<uint64_t>::max() ||
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
-index 564d873..0ca302a 100644
+index 564d873..1008cb9 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
-@@ -823,7 +823,13 @@ namespace ps2_stubs
+@@ -1,3 +1,4 @@
++#include "runtime/host_boot_logo.h"
+ #include "Common.h"
+ #include "MemoryCard.h"
+ 
+@@ -823,7 +824,13 @@ namespace ps2_stubs
  
                          const size_t entryCount =
                              std::min(entries.size(), maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
@@ -2462,6 +2469,14 @@ index 564d873..0ca302a 100644
                          {
                              result = static_cast<int32_t>(entryCount);
                          }
+@@ -858,6 +865,7 @@ namespace ps2_stubs
+ 
+     void sceMcGetInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        setBootStatus("Checking the memory card");
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const uint32_t typePtr = getRegU32(ctx, 6);
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
 index b9551a3..2c5c297 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
@@ -2728,10 +2743,11 @@ index d6b7549..7da6946 100644
  
  static constexpr uint32_t kSifRpcModeNowait = 0x01;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..9fe6e4e 100644
+index 07fcd29..8b3b9ed 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,12 @@
++#include "runtime/host_boot_logo.h"
  #include "Common.h"
  #include "RPC.h"
 +#include <array>
@@ -2743,7 +2759,15 @@ index 07fcd29..9fe6e4e 100644
  
  namespace ps2_syscalls
  {
-@@ -968,35 +973,80 @@ namespace ps2_syscalls
+@@ -222,6 +228,7 @@ namespace ps2_syscalls
+ 
+         trackSifModuleLoadExternal(modulePath, loaded.moduleId);
+         logSifModuleAction("load-emulated", loaded.moduleId, modulePath, 1u);
++        setBootStatus("Starting sound and controllers");
+         setReturnS32(ctx, loaded.moduleId);
+     }
+ 
+@@ -968,35 +975,80 @@ namespace ps2_syscalls
          SifCallRpc(rdram, ctx, runtime);
      }
  
@@ -4005,18 +4029,20 @@ index 0000000..b5d8baf
 +#endif
 diff --git a/ps2xRuntime/src/lib/host_boot_logo.cpp b/ps2xRuntime/src/lib/host_boot_logo.cpp
 new file mode 100644
-index 0000000..3433c82
+index 0000000..9dc6e4f
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_boot_logo.cpp
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,137 @@
 +#include "runtime/host_boot_logo.h"
 +#include "runtime/host_window_title.h"
 +
 +#include "raylib.h"
 +
 +#include <algorithm>
++#include <atomic>
 +#include <cmath>
 +#include <cstdlib>
++#include <string>
 +
 +namespace
 +{
@@ -4027,6 +4053,7 @@ index 0000000..3433c82
 +    double g_pictureTime = -1.0; // when the game had something to show
 +    int g_pictures = 0; // in a row that are not one flat colour
 +    bool g_finished = false;
++    std::atomic<const char *> g_status{"Starting the game"};
 +}
 +
 +void bootLogoSeesPicture(const std::vector<uint8_t> &rgba, uint32_t width, uint32_t height)
@@ -4052,6 +4079,11 @@ index 0000000..3433c82
 +    g_pictures = different > 8u ? g_pictures + 1 : 0;
 +    if (g_pictures >= 4)
 +        g_pictureTime = GetTime();
++}
++
++void setBootStatus(const char *text)
++{
++    g_status.store(text, std::memory_order_relaxed);
 +}
 +
 +void drawBootLogo()
@@ -4129,6 +4161,14 @@ index 0000000..3433c82
 +    }
 +    const float nameIn = std::clamp((time - 0.35f) / kFadeIn, 0.0f, 1.0f) * (1.0f - leaving);
 +    DrawTextEx(nameFont, name, {(width - nameArea.x) * 0.5f, lineTop + height * 0.035f}, nameSize, nameSpacing, Fade(WHITE, 0.8f * nameIn));
++
++    // If it ever stops here, this tells where
++    const char *status = g_status.load(std::memory_order_relaxed);
++    const std::string line = time > 25.0f ? std::string(status) + " (this takes longer than usual)" : std::string(status) + "...";
++    const float lineSize = height * 0.026f;
++    const Vector2 lineArea = MeasureTextEx(nameFont, line.c_str(), lineSize, nameSpacing * 0.6f);
++    DrawTextEx(nameFont, line.c_str(), {(width - lineArea.x) * 0.5f, lineTop + height * 0.05f + nameArea.y}, lineSize, nameSpacing * 0.6f,
++               Fade(WHITE, 0.42f * nameIn));
 +}
 diff --git a/ps2xRuntime/src/lib/host_settings.cpp b/ps2xRuntime/src/lib/host_settings.cpp
 new file mode 100644
@@ -6081,10 +6121,12 @@ index e60e0ba..c8fcd5e 100644
              RUNTIME_LOG("[run] window close requested, breaking out of loop");
              requestStop();
 diff --git a/ps2xRuntime/src/lib/ps2_vfs.cpp b/ps2xRuntime/src/lib/ps2_vfs.cpp
-index aff25e6..bb907a3 100644
+index aff25e6..de8aee6 100644
 --- a/ps2xRuntime/src/lib/ps2_vfs.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vfs.cpp
-@@ -2,12 +2,15 @@
+@@ -1,13 +1,17 @@
++#include "runtime/host_boot_logo.h"
+ #include "runtime/ps2_vfs.h"
  
  #include "runtime/ps2_memory.h"
  #include "runtime/ps2_rom_device.h"
@@ -6100,7 +6142,7 @@ index aff25e6..bb907a3 100644
  #include <limits>
  #include <utility>
  
-@@ -105,6 +108,66 @@ namespace
+@@ -105,6 +109,66 @@ namespace
          size_t m_position = 0u;
      };
  
@@ -6167,7 +6209,7 @@ index aff25e6..bb907a3 100644
      const char *hostMode(uint32_t flags)
      {
          const bool read = (flags & PS2_FIO_O_RDONLY) != 0u || (flags & PS2_FIO_O_RDWR) == PS2_FIO_O_RDWR;
-@@ -157,6 +220,8 @@ PS2Vfs::~PS2Vfs() = default;
+@@ -157,6 +221,8 @@ PS2Vfs::~PS2Vfs() = default;
  int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &mounts, const PS2RomDevice &rom)
  {
      const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
@@ -6176,7 +6218,7 @@ index aff25e6..bb907a3 100644
      if (!parsed)
          return -1;
  
-@@ -174,27 +239,40 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
+@@ -174,27 +240,40 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
      else
      {
          std::filesystem::path hostPath;
@@ -6231,16 +6273,17 @@ index aff25e6..bb907a3 100644
      }
  
      std::lock_guard<std::mutex> lock(m_mutex);
-@@ -202,6 +280,8 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
+@@ -202,6 +281,9 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
          m_nextDescriptor = 3;
      const int32_t descriptor = m_nextDescriptor++;
      m_descriptors.emplace(descriptor, OpenDescriptor{std::move(file), parsed.deviceName, std::string(path)});
++    setBootStatus("Loading the game's files");
 +    if (traceFiles())
 +        std::fprintf(stderr, "[file] open fd=%d %.*s\n", descriptor, static_cast<int>(path.size()), path.data());
      return descriptor;
  }
  
-@@ -215,7 +295,10 @@ int64_t PS2Vfs::read(int32_t descriptor, void *destination, size_t size)
+@@ -215,7 +297,10 @@ int64_t PS2Vfs::read(int32_t descriptor, void *destination, size_t size)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      const auto found = m_descriptors.find(descriptor);
@@ -6252,7 +6295,7 @@ index aff25e6..bb907a3 100644
  }
  
  int64_t PS2Vfs::write(int32_t descriptor, const void *source, size_t size)
-@@ -229,7 +312,10 @@ int64_t PS2Vfs::seek(int32_t descriptor, int64_t offset, int whence)
+@@ -229,7 +314,10 @@ int64_t PS2Vfs::seek(int32_t descriptor, int64_t offset, int whence)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      const auto found = m_descriptors.find(descriptor);
@@ -6264,7 +6307,7 @@ index aff25e6..bb907a3 100644
  }
  
  bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2RomDevice &rom, PS2VfsStat &result) const
-@@ -247,12 +333,20 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
+@@ -247,12 +335,20 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
      }
  
      std::filesystem::path hostPath;

@@ -105,7 +105,7 @@ namespace
             m_work = homeFolder() / kName;
             m_version = readText(m_root / "version.txt");
             m_version.erase(std::find_if(m_version.begin(), m_version.end(), [](char c) { return c <= ' '; }), m_version.end());
-            m_updater.start({L"node.exe", (m_root / "tools" / "update.js").wstring(), L"--check"}, m_root);
+            checkForUpdate();
             std::error_code error;
             for (const auto &entry : fs::directory_iterator(m_root / "games", error))
             {
@@ -253,12 +253,22 @@ namespace
 
         static constexpr float kSide = 300.0f;
 
+        void checkForUpdate()
+        {
+            const bool started = m_updater.start({L"node.exe", (m_root / "tools" / "update.js").wstring(), L"--check"}, m_root);
+            m_updateState = started ? "Checking for updates..." : "Could not check for updates";
+        }
+
         void followUpdate()
         {
             for (const std::string &line : m_updater.takeLines())
             {
                 if (line.starts_with("@update "))
                     m_newVersion = line.substr(8);
+                else if (line == "@current")
+                    m_updateState = "Up to date";
+                else if (line == "@unreachable")
+                    m_updateState = "Could not check for updates";
                 else if (line.starts_with("@progress "))
                     m_updateProgress = std::strtof(line.c_str() + 10, nullptr);
                 else if (line.starts_with("@error ") && m_updating)
@@ -295,6 +305,13 @@ namespace
             {
                 ImGui::PushFont(nullptr, 14.0f * scale);
                 ImGui::TextColored(kGrey, "Version %s", m_version.c_str());
+                ImGui::TextColored(kGrey, "%s", m_updateState.c_str());
+                if (!m_updater.running())
+                {
+                    ImGui::SameLine();
+                    if (ImGui::TextLink("Check again"))
+                        checkForUpdate();
+                }
                 ImGui::PopFont();
             }
         }
@@ -763,6 +780,7 @@ namespace
         Process m_updater;
         std::string m_version;
         std::string m_newVersion;
+        std::string m_updateState;
         float m_updateProgress = 0.0f;
         bool m_updating = false;
         bool m_finished = false;

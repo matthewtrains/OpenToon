@@ -9,8 +9,8 @@ version on your computer, from your disc. The logos and artwork it shows also co
 | Game | Disc | State |
 | --- | --- | --- |
 | SpongeBob SquarePants Featuring Nicktoons: Globs of Doom | SLUS-21818 | Playable, in progress |
-| Nicktoons: Attack of the Toybots | SLUS-21605 | Planned |
-| Nicktoons: Battle for Volcano Island | SLUS-21469 | Planned |
+| Nicktoons: Attack of the Toybots | SLUS-21605 | Planned (reaches the first level) |
+| Nicktoons: Battle for Volcano Island | SLUS-21469 | Playable, in progress |
 | SpongeBob SquarePants: Creature from the Krusty Krab | SLUS-21391 | Planned |
 
 ## Use
