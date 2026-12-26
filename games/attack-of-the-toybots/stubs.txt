@@ -1,0 +1,51 @@
+# Overrides for the SDK names the analyzer matched. "-name@addr" = run the game's own recompiled code,
+# "name@addr" = bind that runtime handler.
+
+# --- handlers that are only placeholders in the runtime
+-_sceSifCmdIntrHdlr@0x0019f4c8
+-_sceRpcGetFPacket@0x0019aaa8
+-_sceRpcGetFPacket2@0x0019aad8
+-_sceFsSemInit@0x0019b8b0
+-sceMpegGetPictureRAW8@0x0031f278
+
+# --- development-kit debug console and TLB setup: nothing to do on a PC
+ret0@0x0019edc8
+ret0@0x0019ee18
+ret0@0x0019ee48
+ret0@0x0019ee78
+ret0@0x0019eeb0
+ret0@0x00199098
+ret0@0x00199230
+ret0@0x00199478
+ret0@0x0019f808
+
+# --- pure computation: the runtime versions assume float arguments, the game passes doubles in GPRs
+-__ieee754_rem_pio2f@0x0032ebb8
+-__kernel_cosf@0x0032f0d0
+-__kernel_sinf@0x0032fb78
+-memcmp@0x001a6550
+-__divdi3@0x0019fc78
+
+# --- movies: run the library that is on the disc (real callbacks, buffering, end of stream) on the emulated IPU
+-sceMpegCreate@0x0031e6c8
+-sceMpegInit@0x0031f170
+-sceMpegGetPicture@0x0031f230
+-sceMpegReset@0x0031f2c0
+-sceMpegAddCallback@0x0031f358
+-sceMpegClearRefBuff@0x0031f4d8
+-_sceMpegFlush@0x00320090
+-sceMpegDemuxPssRing@0x003230c0
+-sceMpegAddStrCallback@0x003234c0
+-sceIpuStopDMA@0x003286b8
+-sceIpuRestartDMA@0x003287a0
+-sceIpuSync@0x003288f0
+-sceIpuInit@0x003289d0
+
+# --- movie sound: the disc's own libsdr client talks to SDRDRV.IRX on the emulated IOP
+-sceSdRemoteInit@0x00328c08
+-sceSdRemote@0x00328cc8
+
+# --- the display setup reads the parameter block that the game's own copy fills in (field or frame mode)
+-sceGsResetGraph@0x0031bd30
+
+

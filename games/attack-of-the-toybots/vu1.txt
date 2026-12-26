@@ -1,0 +1,12 @@
+# VU1 programs of Attack of the Toybots (SLUS-21605): address of the MPG payload in the executable, then the entry points
+# seen in use; "auto" adds everything that looks like an entry point. What is missing here still runs, in the interpreter, and
+# the runtime logs it once ("[VU1] interpreted" or "[VU1] left the translated program").
+33b518 auto
+33cd18 auto
+3408e8 auto
+3436b8 auto
+346178 auto
+346788 auto
+346c58 auto
+3489b8 auto
+34ba18 auto
