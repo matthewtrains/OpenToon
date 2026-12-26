@@ -17,6 +17,22 @@ namespace
 {
     using Function = PS2Runtime::RecompiledFunction;
 
+    // 0x29da78 sets the size of a menu element. The menus and the in-game displays are laid out on a page of 640x480 units,
+    // which the game stretches over the picture. A wider page keeps their shape and puts what belongs to an edge at the
+    // edge. Fades and the bars of cutscenes are as wide as the page; the start-up pictures keep their own shape.
+    void setElementSize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        float width = ctx->f[12];
+        const uint32_t caller = getRegU32(ctx, 31);
+        if (caller == 0x00157188u)
+            width = 640.0f;
+        else if (width == 640.0f)
+            width *= std::max(1.0f, hostAspectRatio() / (4.0f / 3.0f));
+        WRITE32(getRegU32(ctx, 4) + 60u, std::bit_cast<uint32_t>(width));
+        WRITE32(getRegU32(ctx, 4) + 64u, std::bit_cast<uint32_t>(ctx->f[13]));
+        ctx->pc = caller;
+    }
+
     // For test runs: PS2X_LEVEL=<code> goes to that level where the title screen would open: A1L1 to A1L5, A2L1, A2L2, A2L4,
     // A3L2, A3L3, HUB1 to HUB3, BON1 to BON9. The notices before it stay, since the game loads its shared data behind them.
     constexpr uint32_t kGoToLevel = 0x00194118u, kPushState = 0x0014fd10u, kPushTitleReturn = 0x00156cc8u;
@@ -33,6 +49,10 @@ namespace
             return;
         }
         std::memcpy(getMemPtr(rdram, kLevelCode), g_level.c_str(), g_level.size() + 1u);
+        // Each of the 22 levels lists the ones to finish before it (their number comes first in its entry): none in a test run
+        const uint32_t table = READ32(READ32(READ32(kLevels) + 324u) + 8u);
+        for (uint32_t i = 0u; i < 22u; ++i)
+            WRITE32(table + i * 24u, 0u);
         SET_GPR_U32(ctx, 4, READ32(kLevels));
         SET_GPR_U32(ctx, 5, kLevelCode);
         SET_GPR_U32(ctx, 6, 0u);
@@ -105,6 +125,7 @@ namespace
         // runtime serves files itself, so there is no IOP file server to answer the request.
         ps2_game_overrides::bindAddressHandler(runtime, 0x001c2d38u, "ret0");
 
+        runtime.replaceFunction(0x0029da78u, setElementSize);
         g_enterStartScreen = runtime.lookupFunction(kEnterStartScreen);
         g_startScreenOver = runtime.lookupFunction(kStartScreenOver);
         runtime.replaceFunction(kShowLogo, showLogo);

@@ -59,10 +59,11 @@ function textures(b) {
     const head = parts[i].data; if (parts[i].size < 0x200 || parts[i].size > 0x240 || head.length !== parts[i].size || !(parts[i + 1].flags & 0x800000)) continue;
     add(text(head, 0x1f8), head.readUInt32LE(12), head.readUInt32LE(16), head.readUInt32LE(8), parts[i + 1].data, head.readUInt32LE(32));
   }
-  const all = parts.all; if (parts.length === 1 && all.length > 16 && all.readUInt32LE(4) === 16) // Volcano Island: a list of pictures
+  const all = parts.all; if (parts.length === 1 && all.length > 16 && all.readUInt32LE(4) === 16) // Volcano Island: a list of pictures; smaller versions follow the first one
     for (let i = 0, n = all.readUInt32LE(0); i < n && 60 + i * 44 <= all.length; i++) {
-      const at = k => all.readUInt32LE(16 + i * 44 + k), data = all.subarray(at(20), at(20) + at(24)), cells = at(0) === 0x10f;
-      add(text(all, at(4)), at(8), at(12), cells ? 7 : 0, cells ? Buffer.concat([data, all.subarray(at(28), at(28) + at(32) * at(36))]) : data, at(32));
+      const at = k => all.readUInt32LE(16 + i * 44 + k), code = at(0), type = code >= 0x10e ? 7 : code >= 0x107 ? 4 : code >= 0x104 ? 3 : 0; // each with colours of 32, 24 or 16 bits
+      const count = at(8) * at(12), data = all.subarray(at(20), at(20) + (type ? count / { 3: 1, 4: 2, 7: 4 }[type] : at(24)));
+      add(text(all, at(4)).replace(/^.*\\/, ""), at(8), at(12), type, type ? Buffer.concat([data, all.subarray(at(28), at(28) + at(32) * at(36))]) : data, at(32));
     }
   return found;
 }
