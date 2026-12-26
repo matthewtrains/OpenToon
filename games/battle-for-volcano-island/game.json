@@ -1,0 +1,19 @@
+{
+  "title": "Nicktoons: Battle for Volcano Island",
+  "status": "planned",
+  "executable": "SLUS_214.69",
+  "sha1": "9a56eccb5b04f60b2aaea979f105498ee9543605",
+  "art": {
+    "background": {
+      "file": "DATA/MATLIBS/BKG_CONCEPT07_NTSC_ENG.TTL",
+      "names": "^bkg_",
+      "columns": 3,
+      "height": 448
+    },
+    "logo": {
+      "file": "DATA/MATLIBS/BKG_NBFVI_HASALPHA_ENG.TTL",
+      "names": "^bkg_",
+      "columns": 3
+    }
+  }
+}

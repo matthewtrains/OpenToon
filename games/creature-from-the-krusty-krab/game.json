@@ -1,0 +1,15 @@
+{
+  "title": "SpongeBob SquarePants: Creature from the Krusty Krab",
+  "status": "planned",
+  "executable": "SLUS_213.91",
+  "sha1": "7298c86deef044c575576a889ee14a20805771e3",
+  "art": {
+    "background": {
+      "video": "VIDEOPS2/ATTRACT.PSS",
+      "time": 3,
+      "width": 640,
+      "height": 440
+    },
+    "tile": [20, 95, 600, 250]
+  }
+}

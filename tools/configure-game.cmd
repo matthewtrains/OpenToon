@@ -1,0 +1,6 @@
+@echo off
+rem %1 = build directory, %2 = recompiled sources, %3 = folder with already downloaded dependencies (optional)
+set DEPS=
+if not "%~3"=="" set DEPS=-DFETCHCONTENT_SOURCE_DIR_RAYLIB=%~3/raylib-src -DFETCHCONTENT_SOURCE_DIR_IMGUI=%~3/imgui-src -DFETCHCONTENT_SOURCE_DIR_RLIMGUI=%~3/rlimgui-src
+set LLVM=C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin
+cmake -S "%~dp0..\PS2Recomp" -B "%~1" -G Ninja -DCMAKE_C_COMPILER="%LLVM%/clang-cl.exe" -DCMAKE_CXX_COMPILER="%LLVM%/clang-cl.exe" -DCMAKE_LINKER="%LLVM%/lld-link.exe" -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_STUDIO=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_GAME_SOURCE_DIR="%~2" -DPS2X_GAME_OVERRIDE_DIR="%~dp0..\games\globs-of-doom\src" -DCMAKE_EXE_LINKER_FLAGS_RELEASE="/DEBUG /INCREMENTAL:NO /OPT:REF /OPT:ICF" -DPS2X_PARALLEL_GS_DIR="%~dp0../parallel-gs" -DPS2X_IOP_BUILD_TESTS=OFF -DPS2X_ENABLE_LTO=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_RUNNER_UNITY_BUILD_BATCH_SIZE=32 -DFETCHCONTENT_UPDATES_DISCONNECTED=ON %DEPS%

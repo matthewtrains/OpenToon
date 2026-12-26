@@ -1,0 +1,15 @@
+{
+  "title": "Nicktoons: Attack of the Toybots",
+  "status": "planned",
+  "executable": "SLUS_216.05",
+  "sha1": "c3eae36c44906f0a0726c9e6a51a7ca8f4dbb77a",
+  "art": {
+    "background": {
+      "file": "DATA/MATLIBS/BKG_SPLASH_NTSC.TRB",
+      "names": "^bkg_splash_",
+      "columns": 3,
+      "height": 448
+    },
+    "tile": [50, 96, 560, 275]
+  }
+}

@@ -1,0 +1,21 @@
+# The player's own discs and everything made from them never go into the repository
+*.iso
+*.bin
+*.elf
+SL[A-Z][A-Z]_*
+/game/
+/play/
+/mc0/
+/mc1/
+/textures/
+
+# Fetched by tools/port.js
+/PS2Recomp/
+/parallel-gs/
+*.part/
+
+# Built
+*.exe
+*.dll
+*.log
+imgui.ini

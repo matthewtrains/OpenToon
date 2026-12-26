@@ -1,0 +1,4 @@
+// node wavgaps.js <file.wav> [from s] [to s]: dropouts (silent runs inside sound) and clicks (jumps far above the local level)
+const b=require('fs').readFileSync(process.argv[2]);const N=(b.length-44)>>2,L=i=>b.readInt16LE(44+i*4);const from=(+process.argv[3]||0)*48000,to=Math.min(N,(+process.argv[4]||1e9)*48000);
+let z=0,gaps=[],clicks=[],loud=0,avg=50,prev=L(from);for(let i=from+1;i<to;i++){const v=L(i);const d=Math.abs(v-prev);if(d>4000&&d>avg*14)clicks.push((i/48000).toFixed(3));avg+=(d-avg)/400;if(Math.abs(v)<2&&Math.abs(prev)<2){z++}else{if(z>96&&loud>200)gaps.push([((i-z)/48000).toFixed(3),(z/48).toFixed(1)+'ms']);z=0;loud=Math.max(loud*0.9999,Math.abs(v))}prev=v}
+console.log('dropouts',gaps.length,gaps.slice(0,25).map(g=>g.join(' ')).join(' | '));console.log('clicks',clicks.length,clicks.slice(0,30).join(' '));

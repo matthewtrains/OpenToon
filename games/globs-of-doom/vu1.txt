@@ -1,0 +1,10 @@
+# VU1 programs of Globs of Doom (SLUS-21818): address of the MPG payload in the executable, then the entry points seen in
+# use; "auto" adds everything that looks like an entry point. What is missing here still runs, in the interpreter, and the
+# runtime logs it once ("[VU1] interpreted" or "[VU1] left the translated program").
+378198 60 f8 348 4d0 b08 auto
+37bd68 0 1e8 240 310 378 430 auto
+37c3d8 0 18 d0 auto
+37c9d8 auto
+37e738 60 f8 348 4d0 b08 auto
+382308 0 160 250 f38 auto
+385368 0 1e8 240 310 378 568 640 auto

@@ -1,0 +1,18 @@
+{
+  "title": "SpongeBob SquarePants Featuring Nicktoons: Globs of Doom",
+  "status": "playable",
+  "executable": "SLUS_218.18",
+  "sha1": "c59d3b83a4327abefd6e60ad98b67fb7cef05618",
+  "art": {
+    "background": {
+      "file": "DATA/GUI/SPLASH_SCREEN.TRB",
+      "names": "^horror_1_bg_",
+      "columns": 4
+    },
+    "logo": {
+      "file": "DATA/GUI/SPLASH_SCREEN.TRB",
+      "names": "^splash_logo_eng_",
+      "columns": 2
+    }
+  }
+}
