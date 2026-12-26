@@ -48,6 +48,14 @@ for (let a = textEnd - 4; a > textEnd - PAGE; a -= 4) if (W(a) === 0x03e00008) {
 // The code normally ends partway through a page whose remainder is data, so that page fails the check above:
 // carry on instruction by instruction, up to a long run of padding or a word that is no instruction.
 for (let a = textEnd, zeros = 0; a < end && valid(W(a)) && zeros < 64; a += 4) { zeros = W(a) ? 0 : zeros + 1; if (W(a) === 0x03e00008) textEnd = a + 8; }
+// The last functions may end in a jump to another one instead of a return.
+for (let found = true; found;) {
+  found = false; let a = textEnd; while (a < textEnd + 16 && W(a) === 0) a += 4;
+  for (let n = 0; n < 8 && a < end && valid(W(a)) && W(a) !== 0; n++, a += 4) {
+    const target = (W(a) & 0x03ffffff) << 2;
+    if (W(a) >>> 26 === 2 && target >= textStart && target < textEnd && valid(W(a + 4))) { textEnd = a + 8; found = true; break; }
+  }
+}
 // C++ static initialisers may sit in a separate code block after the data, directly followed by their
 // pointer table: look for the longest ascending run of pointers whose targets lie just before the run.
 const ranges = [[textStart, textEnd]];
