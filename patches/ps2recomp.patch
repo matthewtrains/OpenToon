@@ -1408,10 +1408,10 @@ index 0000000..357f846
 +}
 diff --git a/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
 new file mode 100644
-index 0000000..000dc44
+index 0000000..2fbbad3
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -1456,6 +1456,9 @@ index 0000000..000dc44
 +    // Waits for a picture newer than the last one returned here and copies it, tightly packed, with RGB in the low
 +    // three bytes of each pixel (the fourth is undefined). False if none came in time.
 +    virtual bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, uint32_t timeoutMs) = 0;
++
++    // How many vblanks so far found the game showing another of its buffers: the frames it has drawn.
++    virtual uint64_t GameFrames() const = 0;
 +};
 +
 +// The paraLLEl-GS Vulkan renderer. Null when this build has none or the graphics card cannot run it.
@@ -3347,10 +3350,10 @@ index 9281d5f..1ee26bd 100644
  
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
 new file mode 100644
-index 0000000..92c69c1
+index 0000000..0e88da0
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,569 @@
 +#include "runtime/gs/gs_stream_renderer.h"
 +
 +#if PS2X_HAS_PARALLEL_GS
@@ -3366,7 +3369,9 @@ index 0000000..92c69c1
 +#include <condition_variable>
 +#include <cstdio>
 +#include <cstdlib>
++#include <atomic>
 +#include <cstring>
++#include <deque>
 +#include <mutex>
 +#include <thread>
 +
@@ -3472,24 +3477,19 @@ index 0000000..92c69c1
 +
 +        bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, uint32_t timeoutMs) override
 +        {
-+            Frame frame;
-+            {
-+                std::unique_lock<std::mutex> lock(m_frameMutex);
-+                if (!m_frameReady.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() { return m_frame.buffer && m_frameCount != m_shownCount; }))
-+                    return false;
-+                m_shownCount = m_frameCount;
-+                frame = m_frame;
-+            }
-+            Util::register_thread_index(0);
-+            frame.fence->wait();
-+            width = frame.width;
-+            height = frame.height;
-+            pixels.resize(static_cast<size_t>(width) * height * 4u);
-+            const void *mapped = m_device->map_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
-+            std::memcpy(pixels.data(), mapped, pixels.size());
-+            m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++            std::unique_lock<std::mutex> lock(m_frameMutex);
++            if (!m_pictureReady.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() { return !m_pictures.empty(); }))
++                return false;
++            Picture &picture = m_pictures.front();
++            width = picture.width;
++            height = picture.height;
++            std::swap(pixels, picture.pixels);
++            m_spare.push_back(std::move(picture.pixels));
++            m_pictures.pop_front();
 +            return true;
 +        }
++
++        uint64_t GameFrames() const override { return m_gameFrames.load(std::memory_order_relaxed); }
 +
 +    private:
 +        enum class State
@@ -3505,6 +3505,53 @@ index 0000000..92c69c1
 +            uint32_t width = 0u;
 +            uint32_t height = 0u;
 +        };
++        struct Picture
++        {
++            std::vector<uint8_t> pixels;
++            uint32_t width = 0u;
++            uint32_t height = 0u;
++        };
++
++        // Waits for the GPU to finish each picture and fetches it, on a thread of its own: together with showing the
++        // picture that takes longer than a 120th of a second.
++        void FetchPictures()
++        {
++            Util::register_thread_index(0);
++            std::unique_lock<std::mutex> lock(m_frameMutex);
++            for (;;)
++            {
++                m_frameReady.wait(lock, [this]() { return m_stopFetching || !m_frames.empty(); });
++                if (m_stopFetching)
++                    return;
++                Frame frame = std::move(m_frames.front());
++                m_frames.pop_front();
++                Picture picture;
++                if (!m_spare.empty())
++                {
++                    picture.pixels = std::move(m_spare.back());
++                    m_spare.pop_back();
++                }
++                lock.unlock();
++
++                frame.fence->wait();
++                picture.width = frame.width;
++                picture.height = frame.height;
++                picture.pixels.resize(static_cast<size_t>(frame.width) * frame.height * 4u);
++                const void *mapped = m_device->map_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++                std::memcpy(picture.pixels.data(), mapped, picture.pixels.size());
++                m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++                frame = {};
++
++                lock.lock();
++                if (m_pictures.size() >= kMaxWaitingPictures)
++                {
++                    m_spare.push_back(std::move(m_pictures.front().pixels));
++                    m_pictures.pop_front();
++                }
++                m_pictures.push_back(std::move(picture));
++                m_pictureReady.notify_one();
++            }
++        }
 +
 +        static void Append(std::vector<uint8_t> &queue, Kind kind, uint64_t value, const void *data, uint32_t size)
 +        {
@@ -3542,6 +3589,10 @@ index 0000000..92c69c1
 +            m_lastTick = tick;
 +            const VSyncRegisters v{m_regs->pmode, m_regs->smode1, m_regs->smode2, m_regs->syncv, m_regs->dispfb1, m_regs->display1,
 +                                   m_regs->dispfb2, m_regs->display2, m_regs->extbuf, m_regs->extdata, m_regs->extwrite, m_regs->bgcolor, tick, 0u};
++            if (v.dispfb1 != m_shownBuffer1 || v.dispfb2 != m_shownBuffer2)
++                m_gameFrames.fetch_add(1u, std::memory_order_relaxed);
++            m_shownBuffer1 = v.dispfb1;
++            m_shownBuffer2 = v.dispfb2;
 +            Append(m_queue, Kind::VSync, 0u, &v, sizeof(v));
 +        }
 +
@@ -3595,11 +3646,15 @@ index 0000000..92c69c1
 +                const char *profiled = std::getenv("PS2X_PROFILE_THREAD");
 +                if (profiled && std::strcmp(profiled, "gs") == 0)
 +                    ps2_profiler::startForCurrentThread();
++                std::thread fetcher([this]() { FetchPictures(); });
 +                Loop();
-+            }
-+            {
-+                std::lock_guard<std::mutex> lock(m_frameMutex);
-+                m_frame = {};
++                {
++                    std::lock_guard<std::mutex> lock(m_frameMutex);
++                    m_stopFetching = true;
++                }
++                m_frameReady.notify_one();
++                fetcher.join();
++                m_frames.clear();
 +            }
 +            if (m_device)
 +                m_device->wait_idle();
@@ -3805,8 +3860,9 @@ index 0000000..92c69c1
 +                m_device->flush_frame();
 +                {
 +                    std::lock_guard<std::mutex> lock(m_frameMutex);
-+                    std::swap(m_frame, frame);
-+                    ++m_frameCount;
++                    if (m_frames.size() >= kMaxWaitingPictures)
++                        m_frames.pop_front();
++                    m_frames.push_back(std::move(frame));
 +                }
 +                m_frameReady.notify_one();
 +            }
@@ -3815,6 +3871,9 @@ index 0000000..92c69c1
 +
 +        const GSRegisters *m_regs = nullptr;
 +        uint64_t m_lastTick = 0u;
++        uint64_t m_shownBuffer1 = 0u;
++        uint64_t m_shownBuffer2 = 0u;
++        std::atomic<uint64_t> m_gameFrames{0u};
 +        uint32_t m_scale = 1u;
 +        std::string m_texturePack;
 +        bool m_upscaledTextures = false;
@@ -3838,9 +3897,12 @@ index 0000000..92c69c1
 +
 +        std::mutex m_frameMutex;
 +        std::condition_variable m_frameReady;
-+        Frame m_frame;
-+        uint64_t m_frameCount = 0u;
-+        uint64_t m_shownCount = 0u;
++        std::condition_variable m_pictureReady;
++        static constexpr size_t kMaxWaitingPictures = 2u; // the oldest is left out when showing them falls behind
++        std::deque<Frame> m_frames;                       // handed to the GPU
++        std::deque<Picture> m_pictures;                   // ready to be shown
++        std::vector<std::vector<uint8_t>> m_spare;
++        bool m_stopFetching = false;
 +    };
 +}
 +
@@ -5016,7 +5078,7 @@ index 0000000..dc5aa7f
 +
 +#endif
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..0ebe15b 100644
+index e60e0ba..6af3986 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,6 +7,12 @@
@@ -5101,7 +5163,7 @@ index e60e0ba..0ebe15b 100644
              return defaults;
          }();
  
-@@ -375,6 +395,104 @@ namespace
+@@ -375,6 +395,111 @@ namespace
          }
          return out;
      }
@@ -5170,13 +5232,14 @@ index e60e0ba..0ebe15b 100644
 +{
 +    // Shows the frames per second the game itself draws (it points the display at a new buffer for each) and,
 +    // when it falls behind, how far below full speed it runs; width x height is the picture as rendered.
-+    void updateWindowTitle(uint64_t fieldTick, uint64_t dispfb1, uint64_t dispfb2, uint32_t width, uint32_t height)
++    void updateWindowTitle(uint64_t fieldTick, const GSStreamRenderer *stream, uint64_t dispfb1, uint64_t dispfb2, uint32_t width, uint32_t height)
 +    {
 +        static auto lastUpdate = std::chrono::steady_clock::now();
 +        static uint64_t lastTick = fieldTick;
 +        static uint64_t shown1 = dispfb1;
 +        static uint64_t shown2 = dispfb2;
 +        static uint32_t frames = 0u;
++        static uint64_t lastGameFrames = 0u;
 +        if (dispfb1 != shown1 || dispfb2 != shown2)
 +        {
 +            ++frames;
@@ -5187,6 +5250,12 @@ index e60e0ba..0ebe15b 100644
 +        const double elapsed = std::chrono::duration<double>(now - lastUpdate).count();
 +        if (elapsed < 1.0)
 +            return;
++        if (stream) // counted at each vblank, where this only looks now and then
++        {
++            const uint64_t gameFrames = stream->GameFrames();
++            frames = static_cast<uint32_t>(gameFrames - lastGameFrames);
++            lastGameFrames = gameFrames;
++        }
 +        const int fps = static_cast<int>(std::lround(frames / elapsed));
 +        const int speed = static_cast<int>(std::lround(static_cast<double>(fieldTick - lastTick) / elapsed / 59.94 * 100.0));
 +        std::string text = g_windowTitle;
@@ -5206,11 +5275,11 @@ index e60e0ba..0ebe15b 100644
  }
  
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
-@@ -439,6 +557,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -439,6 +564,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
              }
          }
      }
-+    updateWindowTitle(rt->eeScheduler().currentFieldTick(), rt->memory().gs().dispfb1, rt->memory().gs().dispfb2, s_lastWidth, s_lastHeight);
++    updateWindowTitle(rt->eeScheduler().currentFieldTick(), rt->gs().streamRenderer(), rt->memory().gs().dispfb1, rt->memory().gs().dispfb2, s_lastWidth, s_lastHeight);
 +    if (GSStreamRenderer *stream = rt->gs().streamRenderer())
 +    {
 +        // One picture per vblank, shown as soon as it is finished; at 30 FPS every second one.
@@ -5241,7 +5310,7 @@ index e60e0ba..0ebe15b 100644
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
-@@ -551,6 +697,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -551,6 +704,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      UpdateTexture(tex, s_uploadBuffer.data());
@@ -5249,7 +5318,7 @@ index e60e0ba..0ebe15b 100644
      outWidth = width;
      outHeight = height;
      s_hasUploadedFrame = true;
-@@ -569,7 +716,6 @@ PS2Runtime::PS2Runtime()
+@@ -569,7 +723,6 @@ PS2Runtime::PS2Runtime()
  
      // R0 is always zero in MIPS
      m_cpuContext.r[0] = _mm_set1_epi32(0);
@@ -5257,7 +5326,7 @@ index e60e0ba..0ebe15b 100644
      m_cpuContext.vu0_q = 1.0f;
      m_cpuContext.vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
  
-@@ -704,6 +850,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
+@@ -704,6 +857,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
      return m_iopSubsystem->debugSnapshot();
  }
  
@@ -5303,7 +5372,7 @@ index e60e0ba..0ebe15b 100644
  uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
  {
      return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
-@@ -763,6 +948,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -763,6 +955,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -5311,7 +5380,7 @@ index e60e0ba..0ebe15b 100644
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
-@@ -781,6 +967,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -781,6 +974,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -5319,7 +5388,7 @@ index e60e0ba..0ebe15b 100644
                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, top, itop, 65536);
-@@ -797,6 +984,98 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -797,6 +991,98 @@ bool PS2Runtime::syncCoreSubsystems()
      return true;
  }
  
@@ -5418,7 +5487,7 @@ index e60e0ba..0ebe15b 100644
  bool PS2Runtime::initialize(const char *title)
  {
      try
-@@ -817,10 +1096,18 @@ bool PS2Runtime::initialize(const char *title)
+@@ -817,10 +1103,18 @@ bool PS2Runtime::initialize(const char *title)
  #else
          SetConfigFlags(FLAG_WINDOW_RESIZABLE);
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
@@ -5437,7 +5506,7 @@ index e60e0ba..0ebe15b 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1093,6 +1380,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1093,6 +1387,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                                        elfCrc32,
                                        elfCrc32Valid);
  
@@ -5451,7 +5520,7 @@ index e60e0ba..0ebe15b 100644
      RUNTIME_LOG("ELF file loaded successfully. Entry point: 0x" << std::hex << m_cpuContext.pc << std::dec);
      return true;
  }
-@@ -1127,7 +1421,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+@@ -1127,7 +1428,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
      }
      if (normalized.mcRoot.empty())
      {
@@ -5460,7 +5529,7 @@ index e60e0ba..0ebe15b 100644
      }
  
      runtimeIoPaths() = normalized;
-@@ -1146,7 +1440,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1146,7 +1447,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
      {
          paths.hostRoot = paths.elfDirectory;
          paths.cdRoot = paths.elfDirectory;
@@ -5469,7 +5538,7 @@ index e60e0ba..0ebe15b 100644
      }
  
      setIoPaths(paths);
-@@ -1447,6 +1741,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1447,6 +1748,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      // this charge bounds straight-line call chains that have no local loop.
      if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
      {
@@ -5477,7 +5546,7 @@ index e60e0ba..0ebe15b 100644
          return false;
      }
  
-@@ -1458,6 +1753,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1458,6 +1760,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          }
  
          ctx->pc = targetPc;
@@ -5485,7 +5554,7 @@ index e60e0ba..0ebe15b 100644
          return false;
      }
  
-@@ -1485,6 +1781,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1788,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -5493,7 +5562,7 @@ index e60e0ba..0ebe15b 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,7 +1789,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,7 +1796,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -5504,14 +5573,13 @@ index e60e0ba..0ebe15b 100644
      {
          ctx->pc = fallthroughPc;
      }
-@@ -1574,9 +1873,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+@@ -1574,9 +1880,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
  
  void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
  {
 -    for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
 +    if (m_memory.hasCompletedDmacCauses())
-     {
--        ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
++    {
 +        for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
 +        {
 +            ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
@@ -5520,7 +5588,8 @@ index e60e0ba..0ebe15b 100644
 +
 +    // GS interrupts (INTC cause 0); IMR bits 8 and 9 mask SIGNAL and FINISH.
 +    if (g_gsInterruptEvents.load(std::memory_order_relaxed) != 0u)
-+    {
+     {
+-        ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
 +        const uint32_t events = g_gsInterruptEvents.exchange(0u, std::memory_order_acquire);
 +        const uint32_t masked = static_cast<uint32_t>(m_memory.gs().imr >> 8);
 +        if ((events & ~masked) != 0u)
@@ -5530,7 +5599,7 @@ index e60e0ba..0ebe15b 100644
      }
  }
  
-@@ -1902,6 +2215,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
+@@ -1902,6 +2222,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
          normalizedBase = (m_guestHeapSuggestedBase != 0u) ? m_guestHeapSuggestedBase : kGuestHeapDefaultBase;
      }
      m_guestHeapSuggestedBase = normalizedBase;
@@ -5543,7 +5612,7 @@ index e60e0ba..0ebe15b 100644
      resetGuestHeapLocked(normalizedBase, guestLimit);
  }
  
-@@ -2061,6 +2380,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
+@@ -2061,6 +2387,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
  uint32_t PS2Runtime::guestHeapLimit() const
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
@@ -5554,7 +5623,7 @@ index e60e0ba..0ebe15b 100644
      return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
  }
  
-@@ -2315,9 +2638,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2315,9 +2645,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
      m_eeScheduler->postEvent(event);
  }
  
@@ -5577,7 +5646,7 @@ index e60e0ba..0ebe15b 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2470,6 +2805,20 @@ void PS2Runtime::run()
+@@ -2470,6 +2812,20 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -5598,7 +5667,7 @@ index e60e0ba..0ebe15b 100644
      // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
      // drawing on the game thread.
      {
-@@ -2485,6 +2834,8 @@ void PS2Runtime::run()
+@@ -2485,6 +2841,8 @@ void PS2Runtime::run()
  
      std::thread gameThread([&]()
                             {
@@ -5607,7 +5676,7 @@ index e60e0ba..0ebe15b 100644
          ThreadNaming::SetCurrentThreadName("GameThread");
          try
          {
-@@ -2502,6 +2853,7 @@ void PS2Runtime::run()
+@@ -2502,6 +2860,7 @@ void PS2Runtime::run()
          {
              std::cerr << "Error during program execution: unknown exception" << std::endl;
          }
@@ -5615,7 +5684,7 @@ index e60e0ba..0ebe15b 100644
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
-@@ -2541,6 +2893,8 @@ void PS2Runtime::run()
+@@ -2541,6 +2900,8 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -5624,7 +5693,7 @@ index e60e0ba..0ebe15b 100644
          UploadFrame(frameTex, this, presentWidth, presentHeight);
  
          BeginDrawing();
-@@ -2549,23 +2903,90 @@ void PS2Runtime::run()
+@@ -2549,23 +2910,90 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
