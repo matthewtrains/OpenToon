@@ -79,6 +79,24 @@ function bc7(p, w, h) {
 }
 function half(p, w, h) { const W = Math.max(1, w >> 1), H = Math.max(1, h >> 1), out = Buffer.alloc(W * H * 4); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) for (let c = 0; c < 4; c++) { const g = (u, v) => p[(Math.min(h - 1, y * 2 + v) * w + Math.min(w - 1, x * 2 + u)) * 4 + c]; out[(y * W + x) * 4 + c] = g(0, 0) + g(1, 0) + g(0, 1) + g(1, 1) + 2 >> 2; } return out; }
 
+// The upscaler smooths fine grain (sand, stone) away and shifts colours a little. What its picture lacks against the original goes
+// back in, except along strong edges, where that would bring the steps of the original back.
+const CUBIC = [0, 1, 2, 3].map(i => { const t = ((i + 0.5) / SCALE + 0.5) % 1, a = -0.5; return [a * t ** 3 - 2 * a * t * t + a * t, (a + 2) * t ** 3 - (a + 3) * t * t + 1, -(a + 2) * t ** 3 + (2 * a + 3) * t * t - a * t, a * t * t - a * t ** 3]; });
+function restore(big, original) {
+  const { width: w, height: h } = original, n = original.channels, m = big.channels, low = new Float32Array(w * h * 3), lack = new Float32Array(w * h * 3), clamp = (v, e) => v < 0 ? 0 : v >= e ? e - 1 : v;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) { let s = 0; for (let v = 0; v < SCALE; v++) for (let u = 0; u < SCALE; u++) s += big.data[((y * SCALE + v) * big.width + x * SCALE + u) * m + c]; low[(y * w + x) * 3 + c] = s / SCALE ** 2; }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let edge = 0; for (let c = 0; c < 3; c++) edge = Math.max(edge, Math.abs(low[(y * w + clamp(x + 1, w)) * 3 + c] - low[(y * w + clamp(x - 1, w)) * 3 + c]) + Math.abs(low[(clamp(y + 1, h) * w + x) * 3 + c] - low[(clamp(y - 1, h) * w + x) * 3 + c]));
+    const share = 1 - Math.min(1, Math.max(0, (edge - 30) / 50)); for (let c = 0; c < 3; c++) { const i = (y * w + x) * 3 + c; lack[i] = (original.data[(y * w + x) * n + c] - low[i]) * share; }
+  }
+  for (let y = 0; y < big.height; y++) for (let x = 0; x < big.width; x++) {
+    const X = Math.floor((x + 0.5) / SCALE - 0.5), Y = Math.floor((y + 0.5) / SCALE - 0.5), wx = CUBIC[x % SCALE], wy = CUBIC[y % SCALE]; let r = 0, g = 0, b = 0;
+    for (let v = 0; v < 4; v++) for (let u = 0; u < 4; u++) { const i = (clamp(Y + v - 1, h) * w + clamp(X + u - 1, w)) * 3, k = wx[u] * wy[v]; r += lack[i] * k; g += lack[i + 1] * k; b += lack[i + 2] * k; }
+    const o = (y * big.width + x) * m; [r, g, b].forEach((v, c) => { big.data[o + c] = Math.min(255, Math.max(0, big.data[o + c] + v + 0.5)); });
+  }
+  return big;
+}
+
 module.exports = { hash, uploaded, uploadedPalette, unpng, bc7 };
 const cores = () => Math.max(2, Math.min(12, os.cpus().length >> 1));
 const split = (job, data, each) => new Promise((done, fail) => { const n = cores(); let left = n; for (let i = 0; i < n; i++) new Worker(__filename, { workerData: { ...data, job, i, n } }).on('message', each).on('error', fail).on('exit', () => --left || done()); });
@@ -96,7 +114,7 @@ if (!isMainThread && workerData.job) {
       fs.writeFileSync(file, png(c.width, c.height, c.rgba)); parentPort.postMessage({ id, name: t.name, type: t.type, width: t.width, height: t.height, see, wrapX, wrapY });
     }
   } else for (let k = i; k < list.length; k += n) { // -> compressed, with smaller versions
-    const t = list[k], colour = unpng(fs.readFileSync(`${work}/out/${t.id}.png`)), mask = t.see ? unpng(fs.readFileSync(`${work}/out/${t.id}.a.png`)) : null; let w = t.width * SCALE, h = t.height * SCALE, p = Buffer.alloc(w * h * 4);
+    const t = list[k], colour = restore(unpng(fs.readFileSync(`${work}/out/${t.id}.png`)), unpng(fs.readFileSync(`${work}/in/${t.id}.png`))), mask = t.see ? unpng(fs.readFileSync(`${work}/out/${t.id}.a.png`)) : null; let w = t.width * SCALE, h = t.height * SCALE, p = Buffer.alloc(w * h * 4);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const s = (y + PAD * SCALE) * colour.width + x + PAD * SCALE, d = (y * w + x) * 4; for (let c = 0; c < 3; c++) p[d + c] = colour.data[s * colour.channels + c]; let a = mask ? mask.data[s * mask.channels] : 255; a = a >= 250 ? 255 : a <= 5 ? 0 : a; p[d + 3] = Math.round(a * 128 / 255); } // 128 is opaque on the PS2
     const levels = []; for (;;) { levels.push(bc7(p, w, h)); if (w <= 4 || h <= 4) break; p = half(p, w, h); w >>= 1; h >>= 1; } parentPort.postMessage({ id: t.id, levels });
   }

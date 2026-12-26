@@ -11,7 +11,7 @@ index 798e416..21202ac 100644
  target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
  target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..235829e 100644
+index ea00016..7418580 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -12,6 +12,9 @@
@@ -68,7 +68,7 @@ index ea00016..235829e 100644
  
 +		// Texture coordinates are divided by the size of the original, so a larger image just fits.
 +		bool replaced = false;
-+		if (replace_textures && desc.samples == 1 && desc.rect.levels == 1 && !render_pass.is_potential_feedback &&
++		if (replace_textures && desc.samples == 1 && !render_pass.is_potential_feedback &&
 +		    !desc.clamp.desc.has_region_repeat())
 +		{
 +			auto larger = replacer.find(renderer.get_device(), {
@@ -771,10 +771,10 @@ index 0000000..1e5fbe8
 +}
 diff --git a/gs/texture_replacer.cpp b/gs/texture_replacer.cpp
 new file mode 100644
-index 0000000..b5c2669
+index 0000000..091887c
 --- /dev/null
 +++ b/gs/texture_replacer.cpp
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,274 @@
 +#include "texture_replacer.hpp"
 +#include "gs_registers.hpp"
 +#include "gs_util.hpp"
@@ -1007,10 +1007,19 @@ index 0000000..b5c2669
 +	if (offset + level_size() > entry.data.size())
 +		return {};
 +
-+	// The PS2 picks no smaller version for these, so only one is needed.
++	// The PS2 works out which smaller version to use for its own resolution. Both the picture and the texture are larger
++	// here by the same factor, so the same number is the right one. It has 7 at most.
 +	auto info = Vulkan::ImageCreateInfo::immutable_2d_image(width, height, VK_FORMAT_BC7_UNORM_BLOCK);
-+	Vulkan::ImageInitialData initial = { entry.data.data() + offset, 0, 0 };
-+	return device.create_image(info, &initial);
++	Vulkan::ImageInitialData initial[7] = {};
++	info.levels = 0;
++	for (uint32_t i = skip; i < entry.file.levels && info.levels < 7 && offset + level_size() <= entry.data.size(); i++)
++	{
++		initial[info.levels++] = { entry.data.data() + offset, 0, 0 };
++		offset += level_size();
++		width = std::max(1u, width >> 1);
++		height = std::max(1u, height >> 1);
++	}
++	return device.create_image(info, initial);
 +}
 +
 +void TextureReplacer::read_loop()
