@@ -12,7 +12,7 @@ index 798e416..fb8c906 100644
  target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
  target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..d0d6046 100644
+index ea00016..1660df1 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -5,6 +5,8 @@
@@ -56,7 +56,7 @@ index ea00016..d0d6046 100644
  void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
                                            bool ordered_grid, bool super_sampled_textures_)
  {
-@@ -112,6 +132,11 @@ void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
+@@ -112,9 +132,15 @@ void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
  			sampling_rate_y_log2 = 3;
  		}
  		break;
@@ -68,7 +68,11 @@ index ea00016..d0d6046 100644
  	}
  
  	renderer.invalidate_super_sampling_state(sampling_rate_x_log2, sampling_rate_y_log2);
-@@ -168,6 +193,10 @@ void GSInterface::flush_render_pass(FlushReason reason)
++	renderer.kick_compilation_tasks(sampling_rate_x_log2, sampling_rate_y_log2);
+ }
+ 
+ static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
+@@ -168,6 +194,10 @@ void GSInterface::flush_render_pass(FlushReason reason)
  		if (sampling_rate_y_log2 != 0 && rp.coarse_tile_size_log2 > 3)
  			rp.coarse_tile_size_log2 -= 1;
  
@@ -79,7 +83,7 @@ index ea00016..d0d6046 100644
  		for (uint32_t i = 0; i < render_pass.num_instances; i++)
  		{
  			auto &inst = render_pass.instances[i];
-@@ -259,6 +288,14 @@ void GSInterface::flush_render_pass(FlushReason reason)
+@@ -259,6 +289,14 @@ void GSInterface::flush_render_pass(FlushReason reason)
  				}
  			}
  
@@ -94,7 +98,7 @@ index ea00016..d0d6046 100644
  			pass.z_sensitive = inst.z_sensitive;
  			pass.z_write = inst.z_write;
  		}
-@@ -602,6 +639,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+@@ -602,6 +640,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
  		flush_pending_transfer(true);
  	}
  
@@ -104,7 +108,7 @@ index ea00016..d0d6046 100644
  	PageRectCLUT page = {};
  	uint32_t palette_width, palette_height;
  
-@@ -861,8 +901,7 @@ void GSInterface::vertex_kick_xyz(Reg64<XYZBits> xyz)
+@@ -861,8 +902,7 @@ void GSInterface::vertex_kick_xyz(Reg64<XYZBits> xyz)
  	auto &pos = vertex_queue.pos[vertex_queue.count];
  	auto &attr = vertex_queue.attr[vertex_queue.count];
  
@@ -114,7 +118,7 @@ index ea00016..d0d6046 100644
  	pos.z = xyz.desc.Z;
  
  	attr.st.x = registers.st.desc.S;
-@@ -883,8 +922,7 @@ void GSInterface::vertex_kick_xyzf(Reg64<XYZFBits> xyzf)
+@@ -883,8 +923,7 @@ void GSInterface::vertex_kick_xyzf(Reg64<XYZFBits> xyzf)
  	auto &pos = vertex_queue.pos[vertex_queue.count];
  	auto &attr = vertex_queue.attr[vertex_queue.count];
  
@@ -124,7 +128,7 @@ index ea00016..d0d6046 100644
  	pos.z = xyzf.desc.Z;
  
  	attr.st.x = registers.st.desc.S;
-@@ -1263,6 +1301,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1263,6 +1302,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	auto &prim = registers.prim;
  	auto &ctx = registers.ctx[prim.desc.CTXT];
  
@@ -132,7 +136,7 @@ index ea00016..d0d6046 100644
  	if (feedback_mode == FBFeedbackMode::Pixel)
  	{
  		mark_render_pass_has_texture_feedback(ctx.tex0.desc,
-@@ -1592,14 +1631,18 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1592,14 +1632,18 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  	update_texture_page_rects();
  
@@ -153,7 +157,7 @@ index ea00016..d0d6046 100644
  	{
  		desc.samples = 1u << (sampling_rate_x_log2 + sampling_rate_y_log2);
  	}
-@@ -1790,8 +1833,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1790,8 +1834,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
  		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
  
@@ -200,7 +204,7 @@ index ea00016..d0d6046 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -1811,6 +1892,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1811,6 +1893,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	return texture_index;
  }
  
@@ -247,7 +251,7 @@ index ea00016..d0d6046 100644
  void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
  {
  	if (!get_and_clear_dirty_flag(STATE_DIRTY_PRIM_TEMPLATE_BIT))
-@@ -2479,6 +2600,203 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
+@@ -2479,6 +2601,203 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
  	return FBFeedbackMode::Pixel;
  }
  
@@ -451,7 +455,7 @@ index ea00016..d0d6046 100644
  template <bool list_primitive, bool fan_primitive, bool quad, unsigned num_vertices>
  void GSInterface::drawing_kick_append()
  {
-@@ -2520,6 +2838,10 @@ void GSInterface::drawing_kick_append()
+@@ -2520,6 +2839,10 @@ void GSInterface::drawing_kick_append()
  		}
  	}
  
@@ -462,7 +466,7 @@ index ea00016..d0d6046 100644
  	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
  	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
  
-@@ -2690,7 +3012,10 @@ void GSInterface::drawing_kick_append()
+@@ -2690,7 +3013,10 @@ void GSInterface::drawing_kick_append()
  	prim_attr.state = prim_state.state;
  	prim_attr.fbmsk = ctx.frame.desc.FBMSK;
  	prim_attr.fogcol = registers.fogcol.words[0];
@@ -474,7 +478,7 @@ index ea00016..d0d6046 100644
  	                  (ctx.test.desc.AREF << ALPHA_AREF_OFFSET);
  
  	if (quad)
-@@ -2710,6 +3035,11 @@ void GSInterface::drawing_kick_append()
+@@ -2710,6 +3036,11 @@ void GSInterface::drawing_kick_append()
  			prim_attr.state &= ~(1u << STATE_BIT_Z_WRITE);
  	}
  
@@ -486,7 +490,7 @@ index ea00016..d0d6046 100644
  	if (num_vertices == 1)
  	{
  		// Don't interpolate anything.
-@@ -2815,17 +3145,63 @@ void GSInterface::drawing_kick_append()
+@@ -2815,17 +3146,63 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -550,7 +554,7 @@ index ea00016..d0d6046 100644
  	prim_attr.bb = i16vec4(bb);
  
  	TRACE("Primitive", prim_attr);
-@@ -3015,6 +3391,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3015,6 +3392,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
  
@@ -571,7 +575,7 @@ index ea00016..d0d6046 100644
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
  
-@@ -3205,6 +3595,8 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3596,8 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -655,7 +659,7 @@ index 9f05da8..555a03f 100644
  
  	void reset_context_state_registers();
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..c9bd993 100644
+index dbe032d..c89451b 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -90,7 +90,7 @@ struct RangeMerger
@@ -720,15 +724,54 @@ index dbe032d..c9bd993 100644
  	if (options.dynamic_super_sampling)
  		info.size = vram_size * (1 + 1 + int(get_max_supported_super_sampling()));
  	else if (options.super_sampling != SuperSampling::X1)
-@@ -480,6 +486,7 @@ void GSRenderer::kick_compilation_tasks()
- 			{ 1, 2 },
- 			{ 2, 2 },
- 			{ 1, 3 },
-+			{ 2, 3 },
- 		};
+@@ -454,8 +460,22 @@ bool GSRenderer::can_potentially_super_sample() const
+ 	return buffers.gpu->get_create_info().size > vram_size * 2;
+ }
+ 
+-void GSRenderer::kick_compilation_tasks()
++#ifdef _WIN32
++extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
++extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void *, int);
++static void set_background_thread(bool background) { SetThreadPriority(GetCurrentThread(), background ? -2 : 0); }
++#else
++static void set_background_thread(bool) {}
++#endif
++
++void GSRenderer::kick_compilation_tasks(uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2)
+ {
++	uint32_t rate_bit = 1u << (sampling_rate_x_log2 * 4 + sampling_rate_y_log2);
++	bool first = prepared_sampling_rates == 0;
++	if ((prepared_sampling_rates & rate_bit) != 0)
++		return;
++	prepared_sampling_rates |= rate_bit | 1u;
++
+ 	const char *env = getenv("PGS_SKIP_COMPILATION_TASKS");
+ 	if (env && strcmp(env, "1") == 0)
+ 	{
+@@ -472,15 +492,13 @@ void GSRenderer::kick_compilation_tasks()
+ 		cmd->set_program(shaders.ubershader[0][0]);
+ 		Vulkan::DeferredPipelineCompile deferred = {};
+ 
+-		static const struct { uint32_t sample_x, sample_y; } sampling_rates[] = {
+-			{ 0, 0 },
+-			{ 0, 1 },
+-			{ 1, 1 },
+-			{ 0, 2 },
+-			{ 1, 2 },
+-			{ 2, 2 },
+-			{ 1, 3 },
+-		};
++		// Only what this sampling rate needs: preparing every rate kept all cores busy for minutes after each update.
++		struct SamplingRate { uint32_t sample_x, sample_y; };
++		std::vector<SamplingRate> sampling_rates;
++		if (first)
++			sampling_rates.push_back({ 0, 0 });
++		if (rate_bit != 1u)
++			sampling_rates.push_back({ sampling_rate_x_log2, sampling_rate_y_log2 });
  
  		static const uint32_t variant_flags[] = {
-@@ -530,6 +537,7 @@ void GSRenderer::kick_compilation_tasks()
+ 			0,
+@@ -530,6 +548,7 @@ void GSRenderer::kick_compilation_tasks()
  			uint32_t lo, hi;
  		} subgroup_configs[] = {
  			{ 6, 6 },
@@ -736,7 +779,7 @@ index dbe032d..c9bd993 100644
  			{ 4, 6 },
  			{ 3, 6 },
  			{ 2, 6 },
-@@ -548,6 +556,9 @@ void GSRenderer::kick_compilation_tasks()
+@@ -548,6 +567,9 @@ void GSRenderer::kick_compilation_tasks()
  				{
  					for (auto &rates : sampling_rates)
  					{
@@ -746,7 +789,86 @@ index dbe032d..c9bd993 100644
  						for (auto &feedback : feedbacks)
  						{
  							if ((flags & VARIANT_FLAG_FEEDBACK_BIT) != 0)
-@@ -2243,10 +2254,10 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
+@@ -600,6 +622,7 @@ void GSRenderer::kick_compilation_tasks()
+ 		device->submit_discard(cmd);
+ 	}
+ 
++	if (first)
+ 	{
+ 		Vulkan::DeferredPipelineCompile deferred = {};
+ 		auto cmd = device->request_command_buffer();
+@@ -644,6 +667,7 @@ void GSRenderer::kick_compilation_tasks()
+ 		device->submit_discard(cmd);
+ 	}
+ 
++	if (first)
+ 	{
+ 		Vulkan::DeferredPipelineCompile deferred = {};
+ 		auto cmd = device->request_command_buffer();
+@@ -690,6 +714,7 @@ void GSRenderer::kick_compilation_tasks()
+ 		device->submit_discard(cmd);
+ 	}
+ 
++	if (first)
+ 	{
+ 		Vulkan::DeferredPipelineCompile deferred = {};
+ 		auto cmd = device->request_command_buffer();
+@@ -724,29 +749,33 @@ void GSRenderer::kick_compilation_tasks()
+ 		device->submit_discard(cmd);
+ 	}
+ 
+-	size_t num_tasks = tasks.size();
+-	size_t target_threads = (std::thread::hardware_concurrency() + 1) / 2;
+-	size_t tasks_per_thread = num_tasks / target_threads;
++	// The game needs the fast cores, so this stays in the background.
++	struct Queue
++	{
++		std::vector<Vulkan::DeferredPipelineCompile> tasks;
++		std::atomic_size_t next { 0 };
++	};
++	auto queue = std::make_shared<Queue>();
++	queue->tasks = std::move(tasks);
++	size_t target_threads = std::max<size_t>(1, std::thread::hardware_concurrency() / 4);
+ 
+ 	for (size_t thread_index = 0; thread_index < target_threads; thread_index++)
+ 	{
+-		std::vector<Vulkan::DeferredPipelineCompile> deferred(
+-			tasks.data() + thread_index * tasks_per_thread,
+-			tasks.data() + std::min<size_t>((thread_index + 1) * tasks_per_thread, tasks.size())
+-		);
+-
+-		auto async_task = std::async(std::launch::async, [this, moved_tasks = std::move(deferred)]()
++		auto async_task = std::async(std::launch::async, [this, queue]()
+ 		{
+ 			// Just shuts up warnings.
+ 			Util::register_thread_index(0);
+-			for (auto &task: moved_tasks)
++			set_background_thread(true);
++			for (;;)
+ 			{
++				size_t index = queue->next++;
+ 				// If we destroy the device before threads are done spinning.
+-				if (!compilation_tasks_active)
++				if (index >= queue->tasks.size() || !compilation_tasks_active)
+ 					break;
+ 				Vulkan::CommandBuffer::build_compute_pipeline(
+-						device, task, Vulkan::CommandBuffer::CompileMode::AsyncThread);
++						device, queue->tasks[index], Vulkan::CommandBuffer::CompileMode::AsyncThread);
+ 			}
++			set_background_thread(false);
+ 		});
+ 
+ 		compilation_tasks.push_back(std::move(async_task));
+@@ -844,8 +873,6 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+ 	descriptor_timeline = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
+ 	init_luts();
+ 
+-	kick_compilation_tasks();
+-
+ 	// Reserve 1/3 of our budget to slab-allocate image handles.
+ 	Vulkan::HeapBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+ 	device->get_memory_budget(budgets);
+@@ -2243,10 +2270,10 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
  	                                inst.coarse_tiles_height << rp.coarse_tile_size_log2, inst.fb.frame.desc.FBW,
  	                                depth_psm);
  
@@ -759,7 +881,7 @@ index dbe032d..c9bd993 100644
  
  	// Upper half of VRAM is reserved for read-only caching.
  	VkDeviceSize read_only_offset = buffers.gpu->get_create_info().size / 2;
-@@ -2257,12 +2268,20 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
+@@ -2257,12 +2284,20 @@ void GSRenderer::dispatch_cache_read_only_depth(Vulkan::CommandBuffer &cmd, cons
  	{
  		RangeMerger merger;
  		const auto flush_range = [&](VkDeviceSize offset, VkDeviceSize range) {
@@ -781,7 +903,7 @@ index dbe032d..c9bd993 100644
  		};
  
  		for (uint32_t y = 0; y < z_rect.page_height; y++)
-@@ -3187,6 +3206,20 @@ void GSRenderer::ensure_clear_cmd()
+@@ -3187,6 +3222,20 @@ void GSRenderer::ensure_clear_cmd()
  		clear_cmd->begin_region("clear-memory");
  }
  
@@ -802,7 +924,7 @@ index dbe032d..c9bd993 100644
  void GSRenderer::flush_rendering(const RenderPass &rp)
  {
  	if (rp.num_primitives == 0)
-@@ -4127,7 +4160,7 @@ void GSRenderer::transfer_overlap_barrier()
+@@ -4127,7 +4176,7 @@ void GSRenderer::transfer_overlap_barrier()
  }
  
  void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img, const DISPFBBits &dispfb,
@@ -811,7 +933,7 @@ index dbe032d..c9bd993 100644
                                       const Vulkan::Image *promoted)
  {
  	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-@@ -4149,17 +4182,15 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+@@ -4149,17 +4198,15 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
  		cmd.set_storage_buffer(0, 0, *buffers.gpu);
  
  	auto valid_extent = rect.valid_extent;
@@ -833,7 +955,7 @@ index dbe032d..c9bd993 100644
  
  	struct Registers
  	{
-@@ -4316,8 +4347,12 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4316,8 +4363,12 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  	                             priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
  
  	uint32_t super_samples = 1;
@@ -846,7 +968,7 @@ index dbe032d..c9bd993 100644
  
  	if (promoted1 && promoted1->get_create_info().layers < super_samples)
  		promoted1 = nullptr;
-@@ -4425,6 +4460,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4425,6 +4476,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  		high_resolution_scanout = false;
  		field_aware_rendering = false;
  		super_samples = 1;
@@ -854,7 +976,7 @@ index dbe032d..c9bd993 100644
  	}
  	else if (priv.smode1.CMOD == SMODE1Bits::CMOD_PROGRESSIVE && priv.smode1.LC == SMODE1Bits::LC_VGA)
  	{
-@@ -4643,13 +4679,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4643,13 +4695,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  
  		if (image_info.width && image_info.height)
  		{
@@ -871,7 +993,7 @@ index dbe032d..c9bd993 100644
  			device->set_name(*circuit1, "Circuit1");
  		}
  
-@@ -4701,13 +4734,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4701,13 +4750,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  
  		if (image_info.width && image_info.height)
  		{
@@ -888,7 +1010,7 @@ index dbe032d..c9bd993 100644
  			device->set_name(*circuit2, "Circuit2");
  		}
  
-@@ -4763,11 +4793,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4763,11 +4809,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  		uint32_t horiz_resolution1 = circuit2 ? circuit2->get_width() : 0;
  
  		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
@@ -902,7 +1024,7 @@ index dbe032d..c9bd993 100644
  
  		uint32_t magh1 = priv.display1.MAGH + 1;
  		uint32_t magh2 = priv.display2.MAGH + 1;
-@@ -4811,11 +4838,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4811,11 +4854,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  		auto effective_mode_width = mode_width;
  		auto effective_mode_height = mode_height;
  
@@ -916,7 +1038,7 @@ index dbe032d..c9bd993 100644
  
  		bool is_raw_circuit1 =
  				circuit1 && !circuit2 && MMOD == PMODEBits::MMOD_ALPHA_ALP && ALP == 0xff &&
-@@ -4837,8 +4861,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4837,8 +4877,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
  			                  info.dst_stage, info.dst_access);
  
@@ -927,7 +1049,7 @@ index dbe032d..c9bd993 100644
  			result.double_strike = double_strike;
  
  			flush_submit(0);
-@@ -4848,13 +4872,13 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4848,13 +4888,13 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  
  	result.internal_width = mode_width;
  	result.internal_height = mode_height;
@@ -944,7 +1066,7 @@ index dbe032d..c9bd993 100644
  	}
  
  	auto merged = device->create_image(image_info);
-@@ -4920,13 +4944,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4920,13 +4960,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  
  			if (high_resolution_scanout)
  			{
@@ -964,7 +1086,7 @@ index dbe032d..c9bd993 100644
  			}
  
  			cmd.set_viewport(vp);
-@@ -4953,13 +4978,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4953,13 +4994,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  
  			if (high_resolution_scanout)
  			{
@@ -985,7 +1107,7 @@ index dbe032d..c9bd993 100644
  
  			cmd.set_viewport(vp);
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..57c1e00 100644
+index d9acc50..a149bf1 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -12,6 +12,7 @@
@@ -1031,7 +1153,16 @@ index d9acc50..57c1e00 100644
  
  	// Readback stage.
  	void flush_readback(const uint32_t *page_indices, uint32_t num_indices);
-@@ -497,7 +503,7 @@ private:
+@@ -319,6 +325,8 @@ public:
+ 	void invalidate_super_sampling_state(uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2);
+ 
+ 	SuperSampling get_max_supported_super_sampling() const;
++	// Prepares the shaders for this sampling rate in the background.
++	void kick_compilation_tasks(uint32_t sampling_rate_x_log2, uint32_t sampling_rate_y_log2);
+ 
+ 	void set_field_aware_super_sampling(bool enable);
+ 
+@@ -497,7 +505,7 @@ private:
  	};
  
  	void sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img,
@@ -1040,7 +1171,7 @@ index d9acc50..57c1e00 100644
  	                         const Vulkan::Image *promoted);
  
  	static SamplingRect compute_circuit_rect(const PrivRegisterState &priv, uint32_t phase,
-@@ -537,6 +543,7 @@ private:
+@@ -537,13 +545,14 @@ private:
  
  	// Slangmosh
  	Shaders<> shaders;
@@ -1048,6 +1179,14 @@ index d9acc50..57c1e00 100644
  	Vulkan::Program *blit_quad = nullptr;
  	Vulkan::Program *sample_quad[2] = {};
  	Vulkan::Program *weave_quad = nullptr;
+ 
+ 	void drain_compilation_tasks();
+ 	void drain_compilation_tasks_nonblock();
+-	void kick_compilation_tasks();
++	uint32_t prepared_sampling_rates = 0;
+ 	std::atomic_bool compilation_tasks_active;
+ 	std::vector<std::future<void>> compilation_tasks;
+ 
 diff --git a/gs/scene_effects.cpp b/gs/scene_effects.cpp
 new file mode 100644
 index 0000000..97cd979
