@@ -9,6 +9,18 @@
 
 namespace
 {
+    // For test runs: PS2X_SAVE_TEST=1 makes the start of a new game ask about saving, as every later level change does.
+    constexpr uint32_t kChangeLevel = 0x003631d8u;
+    using Function = PS2Runtime::RecompiledFunction;
+    Function g_changeLevel;
+
+    void changeLevel(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kChangeLevel && getRegU32(ctx, 5) == 0u)
+            SET_GPR_U32(ctx, 5, 7u);
+        g_changeLevel(rdram, ctx, runtime);
+    }
+
     void applyKrustyKrab(PS2Runtime &runtime)
     {
         setHostWindowTitle("SpongeBob SquarePants: Creature from the Krusty Krab");
@@ -22,6 +34,12 @@ namespace
         // For test runs: the movie player does nothing, so every movie counts as finished at once.
         if (std::getenv("PS2X_SKIP_MOVIES") != nullptr)
             ps2_game_overrides::bindAddressHandler(runtime, 0x00436a40u, "ret0");
+
+        if (std::getenv("PS2X_SAVE_TEST") != nullptr)
+        {
+            g_changeLevel = runtime.lookupFunction(kChangeLevel);
+            runtime.replaceFunction(kChangeLevel, changeLevel);
+        }
 
         // The streaming driver on the sound processor calls the game when a file has arrived. The game's own request
         // loop answers; only the packet for the answer comes from the runtime.

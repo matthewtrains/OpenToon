@@ -1625,10 +1625,10 @@ index 0000000..357f846
 +}
 diff --git a/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
 new file mode 100644
-index 0000000..2fbbad3
+index 0000000..51cac9d
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,66 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -1670,6 +1670,11 @@ index 0000000..2fbbad3
 +    // Takes effect with the next picture.
 +    virtual void SetOptions(const GSGpuRendererOptions &options) = 0;
 +
++    // A larger version of a movie picture, for which the game's own has gameWidth x gameHeight pixels. It is drawn where the
++    // game draws from an upload whose first pixels are the ones tagMoviePicture wrote.
++    virtual void MoviePicture(uint32_t id, uint32_t width, uint32_t height, uint32_t gameWidth, uint32_t gameHeight,
++                              std::shared_ptr<const std::vector<uint8_t>> pixels) = 0;
++
 +    // Waits for a picture newer than the last one returned here and copies it, tightly packed, with RGB in the low
 +    // three bytes of each pixel (the fourth is undefined). False if none came in time.
 +    virtual bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, uint32_t timeoutMs) = 0;
@@ -1677,6 +1682,15 @@ index 0000000..2fbbad3
 +    // How many vblanks so far found the game showing another of its buffers: the frames it has drawn.
 +    virtual uint64_t GameFrames() const = 0;
 +};
++
++// Marks 4 RGBA pixels as the start of the movie picture's column x.
++inline void tagMoviePicture(uint8_t *pixels, uint32_t id, uint32_t x)
++{
++    const uint8_t tag[16] = {0x4F, 0x54, 0x4D, 0x80, uint8_t(id), uint8_t(id >> 8), uint8_t(id >> 16), 0x80,
++                             uint8_t(x), uint8_t(x >> 8), 0x50, 0x80, 0x49, 0x43, 0x54, 0x80};
++    for (int i = 0; i < 16; ++i)
++        pixels[i] = tag[i];
++}
 +
 +// The paraLLEl-GS Vulkan renderer. Null when this build has none or the graphics card cannot run it.
 +std::unique_ptr<GSStreamRenderer> createGSGpuRenderer(const uint8_t *vram, uint32_t vramSize, const GSRegisters *regs,
@@ -1872,6 +1886,32 @@ index 0000000..aec8208
 +const char *hostWindowTitle();
 +
 +#endif
+diff --git a/ps2xRuntime/include/runtime/large_movie.h b/ps2xRuntime/include/runtime/large_movie.h
+new file mode 100644
+index 0000000..6583a1e
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/large_movie.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <string_view>
++
++class GSStreamRenderer;
++
++// Shows the upscaled movies: movies/<name>.mp4 next to the texture pack, made by tools/movies.js. They have the same pictures as
++// the movies on the disc, in the same order, only larger. The game decodes and draws its own movie as always. The IPU's output
++// for a picture gets a tag, and the renderer draws the larger picture where the game draws from that.
++
++// Where the larger pictures go. Null before the renderer is gone.
++void largeMovieRenderer(GSStreamRenderer *renderer);
++// The game opened a file. If it is a movie that has a larger version, that one gets ready.
++void largeMovieFileOpened(std::string_view ps2Path);
++// The IPU converted count macroblocks to RGBA, 1024 bytes each, which are the last ones in output. A movie's pictures are
++// converted one after the other, each from top to bottom and then from left to right.
++void largeMovieConverted(std::deque<uint8_t> &output, size_t count);
 diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
 index bfa385c..7a7caee 100644
 --- a/ps2xRuntime/include/runtime/ps2_ipu.h
@@ -2719,6 +2759,268 @@ index 6eaafc7..d3d5975 100644
                      }
                  }
              }
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/LargeMovie.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/LargeMovie.cpp
+new file mode 100644
+index 0000000..a033e6f
+--- /dev/null
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/LargeMovie.cpp
+@@ -0,0 +1,256 @@
++#include "runtime/large_movie.h"
++#include "runtime/host_settings.h"
++#include "runtime/gs/gs_stream_renderer.h"
++
++#if !defined(PS2X_HAS_FFMPEG)
++#define PS2X_HAS_FFMPEG 1
++#endif
++
++#if PS2X_HAS_FFMPEG
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libswscale/swscale.h>
++}
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <deque>
++#include <filesystem>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace
++{
++    struct LargePicture
++    {
++        uint32_t width = 0, height = 0;
++        std::shared_ptr<const std::vector<uint8_t>> pixels; // RGBA, with the alpha that the PS2 takes as opaque
++    };
++
++    constexpr uint32_t kScale = 4; // as in tools/movies.js
++
++    // Reads one movie ahead of the game, on its own thread.
++    class LargeMovie
++    {
++    public:
++        explicit LargeMovie(std::string file) : m_file(std::move(file)), m_thread([this] { run(); }) {}
++
++        ~LargeMovie()
++        {
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_stop = true;
++            }
++            m_changed.notify_all();
++            m_thread.join();
++        }
++
++        // In pixels of the game's movie; 0 if it cannot be played
++        void size(uint32_t &width, uint32_t &height)
++        {
++            std::unique_lock<std::mutex> lock(m_mutex);
++            m_changed.wait_for(lock, std::chrono::milliseconds(500), [this] { return m_ended || m_width != 0u; });
++            width = m_width / kScale;
++            height = m_height / kScale;
++        }
++
++        // Without pixels if it does not come in time. They have to be asked for in order.
++        LargePicture picture(uint32_t index)
++        {
++            std::unique_lock<std::mutex> lock(m_mutex);
++            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
++            for (;;)
++            {
++                while (!m_pictures.empty() && m_first < index)
++                {
++                    m_pictures.pop_front();
++                    ++m_first;
++                    m_changed.notify_all();
++                }
++                if (!m_pictures.empty())
++                    return m_first == index ? m_pictures.front() : LargePicture{};
++                if (m_ended || m_changed.wait_until(lock, deadline) == std::cv_status::timeout)
++                    return {};
++            }
++        }
++
++    private:
++        static constexpr size_t kAhead = 6;
++
++        void run()
++        {
++            AVFormatContext *format = nullptr;
++            AVCodecContext *codec = nullptr;
++            AVPacket *packet = av_packet_alloc();
++            AVFrame *frame = av_frame_alloc();
++            SwsContext *scaler = nullptr;
++            const AVCodec *decoder = nullptr;
++            int stream = -1;
++            if (avformat_open_input(&format, m_file.c_str(), nullptr, nullptr) >= 0 && avformat_find_stream_info(format, nullptr) >= 0)
++                stream = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
++            bool ready = false;
++            if (stream >= 0 && decoder)
++            {
++                codec = avcodec_alloc_context3(decoder);
++                avcodec_parameters_to_context(codec, format->streams[stream]->codecpar);
++                codec->thread_count = 8;
++                ready = avcodec_open2(codec, decoder, nullptr) >= 0;
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_width = static_cast<uint32_t>(codec->width);
++                m_height = static_cast<uint32_t>(codec->height);
++            }
++            m_changed.notify_all();
++            if (!ready)
++                std::fprintf(stderr, "[movie] cannot play %s\n", m_file.c_str());
++
++            bool draining = false;
++            while (ready)
++            {
++                const int result = avcodec_receive_frame(codec, frame);
++                if (result == 0)
++                {
++                    scaler = sws_getCachedContext(scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
++                                                  frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_POINT, nullptr, nullptr, nullptr);
++                    auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(frame->width) * frame->height * 4u);
++                    uint8_t *planes[4] = {pixels->data(), nullptr, nullptr, nullptr};
++                    int strides[4] = {frame->width * 4, 0, 0, 0};
++                    if (!scaler || sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, planes, strides) <= 0)
++                        break;
++                    for (size_t i = 3; i < pixels->size(); i += 4)
++                        (*pixels)[i] = 0x80u;
++                    LargePicture picture{static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height), std::move(pixels)};
++                    std::unique_lock<std::mutex> lock(m_mutex);
++                    m_changed.wait(lock, [this] { return m_stop || m_pictures.size() < kAhead; });
++                    if (m_stop)
++                        break;
++                    m_pictures.push_back(std::move(picture));
++                    lock.unlock();
++                    m_changed.notify_all();
++                }
++                else if (result == AVERROR(EAGAIN) && !draining)
++                {
++                    if (av_read_frame(format, packet) < 0)
++                    {
++                        draining = true;
++                        avcodec_send_packet(codec, nullptr);
++                    }
++                    else
++                    {
++                        if (packet->stream_index == stream)
++                            avcodec_send_packet(codec, packet);
++                        av_packet_unref(packet);
++                    }
++                }
++                else
++                    break;
++            }
++
++            sws_freeContext(scaler);
++            av_frame_free(&frame);
++            av_packet_free(&packet);
++            avcodec_free_context(&codec);
++            avformat_close_input(&format);
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_ended = true;
++            }
++            m_changed.notify_all();
++        }
++
++        const std::string m_file;
++        std::mutex m_mutex;
++        std::condition_variable m_changed;
++        std::deque<LargePicture> m_pictures;
++        uint32_t m_width = 0, m_height = 0;
++        uint32_t m_first = 0; // the number of the first one in m_pictures
++        bool m_stop = false;
++        bool m_ended = false;
++        std::thread m_thread;
++    };
++
++    std::mutex g_mutex;
++    std::shared_ptr<LargeMovie> g_movie;
++    uint64_t g_macroblocks = 0; // converted since the movie was opened
++    uint32_t g_pictureId = 0;   // of the current picture, 0 if it has no larger version
++    uint32_t g_lastId = 0;
++    GSStreamRenderer *g_renderer = nullptr;
++}
++
++void largeMovieFileOpened(std::string_view ps2Path)
++{
++    std::string name(ps2Path.substr(0, ps2Path.find(';')));
++    name.erase(0, name.find_last_of("\\/:") + 1);
++    for (char &c : name)
++        c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c;
++    if (name.size() < 5 || name.compare(name.size() - 4, 4, ".PSS") != 0)
++        return;
++
++    std::shared_ptr<LargeMovie> old, movie;
++    const std::string pack = hostTexturePack();
++    if (!pack.empty() && hostSettings().upscaledTextures)
++    {
++        std::error_code error;
++        const std::filesystem::path file = std::filesystem::path(std::u8string(pack.begin(), pack.end())).parent_path() / "movies" / (name.substr(0, name.size() - 4) + ".mp4");
++        if (std::filesystem::exists(file, error))
++        {
++            const std::u8string text = file.u8string();
++            movie = std::make_shared<LargeMovie>(std::string(text.begin(), text.end()));
++        }
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    old = std::move(g_movie);
++    g_movie = std::move(movie);
++    g_macroblocks = 0;
++    g_pictureId = 0;
++}
++
++void largeMovieRenderer(GSStreamRenderer *renderer)
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    g_renderer = renderer;
++}
++
++void largeMovieConverted(std::deque<uint8_t> &output, size_t count)
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (!g_movie || !g_renderer)
++        return;
++    uint32_t width = 0, height = 0;
++    g_movie->size(width, height);
++    const uint32_t rows = (height + 15u) / 16u, all = (width + 15u) / 16u * rows;
++    if (all == 0u)
++        return;
++    for (size_t i = 0; i < count; ++i, ++g_macroblocks)
++    {
++        const uint32_t place = static_cast<uint32_t>(g_macroblocks % all);
++        if (place == 0u)
++        {
++            g_pictureId = 0u;
++            LargePicture large = g_movie->picture(static_cast<uint32_t>(g_macroblocks / all));
++            if (large.pixels && hostSettings().upscaledTextures)
++            {
++                g_lastId = (g_lastId + 1u) & 0xFFFFFFu;
++                g_pictureId = g_lastId;
++                g_renderer->MoviePicture(g_pictureId, large.width, large.height, width, height, std::move(large.pixels));
++            }
++        }
++        if (g_pictureId != 0u && place % rows == 0u)
++        {
++            uint8_t tag[16];
++            tagMoviePicture(tag, g_pictureId, place / rows * 16u);
++            std::copy(tag, tag + 16, output.end() - static_cast<ptrdiff_t>((count - i) * 1024u));
++        }
++    }
++}
++#else
++void largeMovieRenderer(GSStreamRenderer *) {}
++void largeMovieFileOpened(std::string_view) {}
++void largeMovieConverted(std::deque<uint8_t> &, size_t) {}
++#endif
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
 index 5f92599..d38ba19 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
@@ -2771,7 +3073,7 @@ index 44eaef4..8105950 100644
          const bool presentationComplete =
              presentationEnd == std::numeric_limits<uint64_t>::max() ||
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
-index 564d873..1008cb9 100644
+index 564d873..e80a38e 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
 @@ -1,3 +1,4 @@
@@ -2779,8 +3081,32 @@ index 564d873..1008cb9 100644
  #include "Common.h"
  #include "MemoryCard.h"
  
-@@ -823,7 +824,13 @@ namespace ps2_stubs
+@@ -89,6 +90,7 @@ namespace ps2_stubs
+         int32_t g_mcLastResult = 0;
+         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
+         std::array<McPortState, 2> g_mcPorts{};
++        size_t g_mcDirListed = 0u; // entries handed out since sceMcGetDir last started a listing
+         int32_t g_cvMcFileCursor = 0;
  
+         constexpr int32_t kCvMcSaveFileBytes = 0x838;
+@@ -699,6 +701,7 @@ namespace ps2_stubs
+         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
+         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
+         const std::string rawPath = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
++        const bool continues = getRegU32(ctx, 7) == 1u; // mode 0 starts a listing, mode 1 asks for what comes after it
+         const int32_t maxEntries = static_cast<int32_t>(getRegU32(ctx, 8));
+         const uint32_t tableAddr = getRegU32(ctx, 9);
+ 
+@@ -821,15 +824,28 @@ namespace ps2_stubs
+                             entries.push_back(tableEntry);
+                         }
+ 
++                        if (maxEntries >= 0)
++                        {
++                            if (!continues)
++                                g_mcDirListed = 0u;
++                            entries.erase(entries.begin(), entries.begin() + std::min(g_mcDirListed, entries.size()));
++                        }
                          const size_t entryCount =
                              std::min(entries.size(), maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
 -                        if (entryCount == 0u || tableAddr == 0u)
@@ -2794,7 +3120,23 @@ index 564d873..1008cb9 100644
                          {
                              result = static_cast<int32_t>(entryCount);
                          }
-@@ -858,6 +865,7 @@ namespace ps2_stubs
+                         else if (uint8_t *dst = getMemPtr(rdram, tableAddr))
+                         {
+                             std::memcpy(dst, entries.data(), entryCount * sizeof(SceMcTblGetDir));
++                            g_mcDirListed += entryCount;
+                             result = static_cast<int32_t>(entryCount);
+                         }
+                         else
+@@ -843,7 +859,7 @@ namespace ps2_stubs
+             setMcCommandResultLocked(kMcCmdGetDir, result);
+         }
+         RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
+-                                        << "' maxent=" << maxEntries << " -> result=" << result);
++                                        << "' mode=" << continues << " maxent=" << maxEntries << " -> result=" << result);
+         setReturnS32(ctx, 0);
+     }
+ 
+@@ -858,6 +874,7 @@ namespace ps2_stubs
  
      void sceMcGetInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -3905,10 +4247,10 @@ index 9281d5f..1ee26bd 100644
  
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
 new file mode 100644
-index 0000000..12090c5
+index 0000000..46f14c5
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,586 @@
 +#include "runtime/gs/gs_stream_renderer.h"
 +
 +#if PS2X_HAS_PARALLEL_GS
@@ -4012,6 +4354,12 @@ index 0000000..12090c5
 +        void Clear(uint32_t context, uint32_t rgba) override { Push(Kind::Clear, rgba, nullptr, context); }
 +        void Reset() override { Push(Kind::Reset, 0u, nullptr, 0u); }
 +        void SetOptions(const GSGpuRendererOptions &options) override { Push(Kind::Options, options.scale | (options.upscaledTextures ? 256u : 0u), nullptr, options.samples); }
++
++        void MoviePicture(uint32_t id, uint32_t width, uint32_t height, uint32_t gameWidth, uint32_t gameHeight,
++                          std::shared_ptr<const std::vector<uint8_t>> pixels) override
++        {
++            m_gs->add_movie_picture({id, width, height, gameWidth, gameHeight, std::move(pixels), {}});
++        }
 +
 +        uint32_t ReadLocalToHost(uint8_t *dst, uint32_t maxBytes) override
 +        {
@@ -5008,10 +5356,16 @@ index ebe81e7..9ab5cae 100644
      mutable std::mutex m_hostFileMutex;
      std::unordered_map<uint64_t, HostFile> m_hostFiles;
 diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
-index 238edd3..5fcfc71 100644
+index 238edd3..1f0252e 100644
 --- a/ps2xRuntime/src/lib/ps2_ipu.cpp
 +++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
-@@ -274,6 +274,7 @@ void Ps2Ipu::reset()
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_ipu.h"
++#include "runtime/large_movie.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -274,6 +275,7 @@ void Ps2Ipu::reset()
      m_output.clear();
      m_releasedBytes = 0;
      m_releaseCycles = 0;
@@ -5019,7 +5373,7 @@ index 238edd3..5fcfc71 100644
      m_intraMatrix.fill(16u);
      m_nonIntraMatrix.fill(16u);
      m_vqClut.fill(0u);
-@@ -302,21 +303,13 @@ uint32_t Ps2Ipu::readRegister(uint32_t address) const
+@@ -302,21 +304,13 @@ uint32_t Ps2Ipu::readRegister(uint32_t address) const
      case kRegTop:
      {
          // BSTOP shows the next 32 bits without consuming them; reads must not disturb the stream.
@@ -5046,7 +5400,7 @@ index 238edd3..5fcfc71 100644
      default:
          return 0u;
      }
-@@ -366,6 +359,13 @@ void Ps2Ipu::advance(uint64_t eeCycles)
+@@ -366,6 +360,13 @@ void Ps2Ipu::advance(uint64_t eeCycles)
      // Output appears after a short latency and then flows freely: the lag is what games that re-arm
      // fromIPU rely on, while throttling throughput starves movie players that busy-wait on the drain.
      m_releaseCycles += eeCycles;
@@ -5060,7 +5414,7 @@ index 238edd3..5fcfc71 100644
      if (m_releaseCycles < kEeCyclesPerMacroblock)
          return;
      m_releaseCycles = 0;
-@@ -450,6 +450,7 @@ void Ps2Ipu::runCommand()
+@@ -450,6 +451,7 @@ void Ps2Ipu::runCommand()
  
  void Ps2Ipu::executeCommand()
  {
@@ -5068,7 +5422,7 @@ index 238edd3..5fcfc71 100644
      switch (m_cmd >> 28)
      {
      case kCmdBclr:
-@@ -534,6 +535,14 @@ bool Ps2Ipu::ensureBits(uint32_t count)
+@@ -534,6 +536,14 @@ bool Ps2Ipu::ensureBits(uint32_t count)
      return m_bitPos + count <= m_fifo.size() * 8u;
  }
  
@@ -5083,10 +5437,12 @@ index 238edd3..5fcfc71 100644
  uint32_t Ps2Ipu::peekBits(uint32_t count)
  {
      if (count == 0u)
-@@ -633,6 +642,7 @@ void Ps2Ipu::commandCsc()
+@@ -633,6 +643,9 @@ void Ps2Ipu::commandCsc()
          }
          emitMacroblock(raw, raw + 256, raw + 320, rgb16, dither);
      }
++    if (!rgb16)
++        largeMovieConverted(m_output, count);
 +    m_cscMacroblockBytes = rgb16 ? 512u : 1024u;
  }
  
@@ -5995,7 +6351,7 @@ index 0000000..6484d47
 +
 +#endif
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..c8fcd5e 100644
+index e60e0ba..5738317 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,7 +7,14 @@
@@ -6021,13 +6377,14 @@ index e60e0ba..c8fcd5e 100644
  #include <limits>
  #include <chrono>
  #include <atomic>
-@@ -29,8 +37,18 @@
+@@ -29,8 +37,19 @@
  #include <cstdlib>
  #include <thread>
  #include <unordered_map>
 +#include <vector>
 +#include "runtime/ps2_profiler.h"
 +#include "runtime/host_boot_logo.h"
++#include "runtime/large_movie.h"
  #include <sstream>
  
 +// The folder "mc0" next to the game; PS2X_MEMORY_CARD=<folder> gives test runs a card of their own.
@@ -6040,7 +6397,7 @@ index e60e0ba..c8fcd5e 100644
  namespace ps2_stubs
  {
      void resetSifState();
-@@ -209,6 +227,7 @@ namespace
+@@ -209,6 +228,7 @@ namespace
          ctx->vu0_clip_flags = 0;
          ctx->vu0_clip_flags2 = 0;
          ctx->vu0_mac_flags = 0;
@@ -6048,7 +6405,7 @@ index e60e0ba..c8fcd5e 100644
          ctx->vu0_status = 0;
          ctx->vu0_q = 1.0f;
          ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
-@@ -219,6 +238,7 @@ namespace
+@@ -219,6 +239,7 @@ namespace
      void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
      {
          std::memset(&state, 0, sizeof(state));
@@ -6056,7 +6413,7 @@ index e60e0ba..c8fcd5e 100644
  
          for (uint32_t i = 0; i < 32u; ++i)
          {
-@@ -237,7 +257,7 @@ namespace
+@@ -237,7 +258,7 @@ namespace
          _mm_storeu_si128(reinterpret_cast<__m128i *>(rWords), _mm_castps_si128(ctx->vu0_r));
          state.r = 0x3F800000u | (rWords[0] & 0x007FFFFFu);
          state.pc = ctx->vu0_pc;
@@ -6065,7 +6422,7 @@ index e60e0ba..c8fcd5e 100644
          state.clip = ctx->vu0_clip_flags;
          state.status = ctx->vu0_status;
          state.itop = ctx->vu0_itop;
-@@ -268,6 +288,7 @@ namespace
+@@ -268,6 +289,7 @@ namespace
          ctx->vu0_i = state.i;
          ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(state.r)));
          ctx->vu0_mac_flags = state.mac;
@@ -6073,7 +6430,7 @@ index e60e0ba..c8fcd5e 100644
          ctx->vu0_clip_flags = state.clip;
          ctx->vu0_clip_flags2 = state.clip;
          ctx->vu0_status = static_cast<uint16_t>(state.status);
-@@ -341,7 +362,7 @@ namespace
+@@ -341,7 +363,7 @@ namespace
              defaults.elfDirectory = ec ? std::filesystem::path(".") : cwd.lexically_normal();
              defaults.hostRoot = defaults.elfDirectory;
              defaults.cdRoot = defaults.elfDirectory;
@@ -6082,7 +6439,7 @@ index e60e0ba..c8fcd5e 100644
              return defaults;
          }();
  
-@@ -375,6 +396,111 @@ namespace
+@@ -375,6 +397,111 @@ namespace
          }
          return out;
      }
@@ -6194,7 +6551,7 @@ index e60e0ba..c8fcd5e 100644
  }
  
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
-@@ -439,6 +565,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -439,6 +566,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
              }
          }
      }
@@ -6229,7 +6586,7 @@ index e60e0ba..c8fcd5e 100644
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
-@@ -551,6 +705,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -551,6 +706,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      UpdateTexture(tex, s_uploadBuffer.data());
@@ -6237,7 +6594,7 @@ index e60e0ba..c8fcd5e 100644
      outWidth = width;
      outHeight = height;
      s_hasUploadedFrame = true;
-@@ -569,7 +724,6 @@ PS2Runtime::PS2Runtime()
+@@ -569,7 +725,6 @@ PS2Runtime::PS2Runtime()
  
      // R0 is always zero in MIPS
      m_cpuContext.r[0] = _mm_set1_epi32(0);
@@ -6245,7 +6602,15 @@ index e60e0ba..c8fcd5e 100644
      m_cpuContext.vu0_q = 1.0f;
      m_cpuContext.vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
  
-@@ -704,6 +858,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
+@@ -608,6 +763,7 @@ PS2Runtime::~PS2Runtime()
+     try
+     {
+         requestStop();
++        largeMovieRenderer(nullptr);
+         m_iopSubsystem.reset();
+         m_iopHost.reset();
+ #if defined(PLATFORM_VITA)
+@@ -704,6 +860,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
      return m_iopSubsystem->debugSnapshot();
  }
  
@@ -6291,7 +6656,7 @@ index e60e0ba..c8fcd5e 100644
  uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
  {
      return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
-@@ -763,6 +956,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -763,6 +958,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -6299,7 +6664,7 @@ index e60e0ba..c8fcd5e 100644
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
-@@ -781,6 +975,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -781,6 +977,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -6307,7 +6672,7 @@ index e60e0ba..c8fcd5e 100644
                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, top, itop, 65536);
-@@ -797,6 +992,98 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -797,6 +994,98 @@ bool PS2Runtime::syncCoreSubsystems()
      return true;
  }
  
@@ -6406,7 +6771,7 @@ index e60e0ba..c8fcd5e 100644
  bool PS2Runtime::initialize(const char *title)
  {
      try
-@@ -817,10 +1104,18 @@ bool PS2Runtime::initialize(const char *title)
+@@ -817,10 +1106,18 @@ bool PS2Runtime::initialize(const char *title)
  #else
          SetConfigFlags(FLAG_WINDOW_RESIZABLE);
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
@@ -6425,7 +6790,7 @@ index e60e0ba..c8fcd5e 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1093,6 +1388,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1093,6 +1390,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                                        elfCrc32,
                                        elfCrc32Valid);
  
@@ -6439,7 +6804,7 @@ index e60e0ba..c8fcd5e 100644
      RUNTIME_LOG("ELF file loaded successfully. Entry point: 0x" << std::hex << m_cpuContext.pc << std::dec);
      return true;
  }
-@@ -1127,7 +1429,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+@@ -1127,7 +1431,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
      }
      if (normalized.mcRoot.empty())
      {
@@ -6448,7 +6813,7 @@ index e60e0ba..c8fcd5e 100644
      }
  
      runtimeIoPaths() = normalized;
-@@ -1146,7 +1448,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1146,7 +1450,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
      {
          paths.hostRoot = paths.elfDirectory;
          paths.cdRoot = paths.elfDirectory;
@@ -6457,7 +6822,7 @@ index e60e0ba..c8fcd5e 100644
      }
  
      setIoPaths(paths);
-@@ -1447,6 +1749,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1447,6 +1751,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      // this charge bounds straight-line call chains that have no local loop.
      if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
      {
@@ -6465,7 +6830,7 @@ index e60e0ba..c8fcd5e 100644
          return false;
      }
  
-@@ -1458,6 +1761,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1458,6 +1763,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          }
  
          ctx->pc = targetPc;
@@ -6473,7 +6838,7 @@ index e60e0ba..c8fcd5e 100644
          return false;
      }
  
-@@ -1485,6 +1789,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1791,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -6481,7 +6846,7 @@ index e60e0ba..c8fcd5e 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,7 +1797,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,7 +1799,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -6492,7 +6857,7 @@ index e60e0ba..c8fcd5e 100644
      {
          ctx->pc = fallthroughPc;
      }
-@@ -1574,9 +1881,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+@@ -1574,9 +1883,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
  
  void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
  {
@@ -6518,7 +6883,7 @@ index e60e0ba..c8fcd5e 100644
      }
  }
  
-@@ -1902,6 +2223,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
+@@ -1902,6 +2225,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
          normalizedBase = (m_guestHeapSuggestedBase != 0u) ? m_guestHeapSuggestedBase : kGuestHeapDefaultBase;
      }
      m_guestHeapSuggestedBase = normalizedBase;
@@ -6531,7 +6896,7 @@ index e60e0ba..c8fcd5e 100644
      resetGuestHeapLocked(normalizedBase, guestLimit);
  }
  
-@@ -2061,6 +2388,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
+@@ -2061,6 +2390,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
  uint32_t PS2Runtime::guestHeapLimit() const
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
@@ -6542,7 +6907,7 @@ index e60e0ba..c8fcd5e 100644
      return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
  }
  
-@@ -2315,9 +2646,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2315,9 +2648,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
      m_eeScheduler->postEvent(event);
  }
  
@@ -6565,7 +6930,7 @@ index e60e0ba..c8fcd5e 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2470,6 +2813,20 @@ void PS2Runtime::run()
+@@ -2470,6 +2815,21 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -6580,13 +6945,14 @@ index e60e0ba..c8fcd5e 100644
 +            gpuOptions.samples = static_cast<uint32_t>(std::max(1, std::atoi(samples)));
 +        m_gs.setStreamRenderer(createGSGpuRenderer(m_memory.getGSVRAM(), PS2_GS_VRAM_SIZE, &m_memory.gs(), gpuOptions));
 +    }
++    largeMovieRenderer(m_gs.streamRenderer());
 +    if (m_gs.streamRenderer())
 +        SetTargetFPS(0); // the renderer's pictures set the pace
 +
      // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
      // drawing on the game thread.
      {
-@@ -2485,7 +2842,11 @@ void PS2Runtime::run()
+@@ -2485,7 +2845,11 @@ void PS2Runtime::run()
  
      std::thread gameThread([&]()
                             {
@@ -6598,7 +6964,7 @@ index e60e0ba..c8fcd5e 100644
          try
          {
              m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
-@@ -2502,6 +2863,7 @@ void PS2Runtime::run()
+@@ -2502,6 +2866,7 @@ void PS2Runtime::run()
          {
              std::cerr << "Error during program execution: unknown exception" << std::endl;
          }
@@ -6606,7 +6972,7 @@ index e60e0ba..c8fcd5e 100644
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
-@@ -2541,6 +2903,8 @@ void PS2Runtime::run()
+@@ -2541,6 +2906,8 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -6615,7 +6981,7 @@ index e60e0ba..c8fcd5e 100644
          UploadFrame(frameTex, this, presentWidth, presentHeight);
  
          BeginDrawing();
-@@ -2549,23 +2913,90 @@ void PS2Runtime::run()
+@@ -2549,23 +2916,90 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -6712,11 +7078,12 @@ index e60e0ba..c8fcd5e 100644
              RUNTIME_LOG("[run] window close requested, breaking out of loop");
              requestStop();
 diff --git a/ps2xRuntime/src/lib/ps2_vfs.cpp b/ps2xRuntime/src/lib/ps2_vfs.cpp
-index aff25e6..de8aee6 100644
+index aff25e6..f3960df 100644
 --- a/ps2xRuntime/src/lib/ps2_vfs.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vfs.cpp
-@@ -1,13 +1,17 @@
+@@ -1,13 +1,18 @@
 +#include "runtime/host_boot_logo.h"
++#include "runtime/large_movie.h"
  #include "runtime/ps2_vfs.h"
  
  #include "runtime/ps2_memory.h"
@@ -6733,7 +7100,7 @@ index aff25e6..de8aee6 100644
  #include <limits>
  #include <utility>
  
-@@ -105,6 +109,66 @@ namespace
+@@ -105,6 +110,66 @@ namespace
          size_t m_position = 0u;
      };
  
@@ -6800,7 +7167,7 @@ index aff25e6..de8aee6 100644
      const char *hostMode(uint32_t flags)
      {
          const bool read = (flags & PS2_FIO_O_RDONLY) != 0u || (flags & PS2_FIO_O_RDWR) == PS2_FIO_O_RDWR;
-@@ -157,6 +221,8 @@ PS2Vfs::~PS2Vfs() = default;
+@@ -157,6 +222,8 @@ PS2Vfs::~PS2Vfs() = default;
  int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &mounts, const PS2RomDevice &rom)
  {
      const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
@@ -6809,7 +7176,7 @@ index aff25e6..de8aee6 100644
      if (!parsed)
          return -1;
  
-@@ -174,27 +240,40 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
+@@ -174,34 +241,51 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
      else
      {
          std::filesystem::path hostPath;
@@ -6863,8 +7230,9 @@ index aff25e6..de8aee6 100644
 -        file = std::make_unique<HostOpenFile>(stream);
      }
  
++    largeMovieFileOpened(path);
      std::lock_guard<std::mutex> lock(m_mutex);
-@@ -202,6 +281,9 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
+     if (m_nextDescriptor < 3)
          m_nextDescriptor = 3;
      const int32_t descriptor = m_nextDescriptor++;
      m_descriptors.emplace(descriptor, OpenDescriptor{std::move(file), parsed.deviceName, std::string(path)});
@@ -6874,7 +7242,7 @@ index aff25e6..de8aee6 100644
      return descriptor;
  }
  
-@@ -215,7 +297,10 @@ int64_t PS2Vfs::read(int32_t descriptor, void *destination, size_t size)
+@@ -215,7 +299,10 @@ int64_t PS2Vfs::read(int32_t descriptor, void *destination, size_t size)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      const auto found = m_descriptors.find(descriptor);
@@ -6886,7 +7254,7 @@ index aff25e6..de8aee6 100644
  }
  
  int64_t PS2Vfs::write(int32_t descriptor, const void *source, size_t size)
-@@ -229,7 +314,10 @@ int64_t PS2Vfs::seek(int32_t descriptor, int64_t offset, int whence)
+@@ -229,7 +316,10 @@ int64_t PS2Vfs::seek(int32_t descriptor, int64_t offset, int whence)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      const auto found = m_descriptors.find(descriptor);
@@ -6898,7 +7266,7 @@ index aff25e6..de8aee6 100644
  }
  
  bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2RomDevice &rom, PS2VfsStat &result) const
-@@ -247,12 +335,20 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
+@@ -247,12 +337,20 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
      }
  
      std::filesystem::path hostPath;
@@ -8811,7 +9179,7 @@ index 4261bfa..8af2ff8 100644
          {
              TestEnv env;
 diff --git a/ps2xTest/src/ps2_runtime_io_tests.cpp b/ps2xTest/src/ps2_runtime_io_tests.cpp
-index 946ecde..64be6c1 100644
+index 946ecde..4359cf0 100644
 --- a/ps2xTest/src/ps2_runtime_io_tests.cpp
 +++ b/ps2xTest/src/ps2_runtime_io_tests.cpp
 @@ -2,6 +2,7 @@
@@ -8877,10 +9245,39 @@ index 946ecde..64be6c1 100644
          tc.Run("libc fseek sign-extends negative guest offsets", [](TestCase &t)
          {
              TestContext test;
-@@ -637,6 +686,28 @@ void register_ps2_runtime_io_tests()
+@@ -637,6 +686,57 @@ void register_ps2_runtime_io_tests()
                       "sceMcGetDir file entries should carry the closed-file attribute");
          });
  
++        tc.Run("sceMcGetDir continues a listing where it stopped", [](TestCase &t)
++        {
++            TestContext test;
++            std::filesystem::create_directories(test.paths.mcRoot / "SAVEDATA");
++            for (const char *name : {"a.dat", "b.dat", "c.dat"})
++                std::ofstream(test.paths.mcRoot / "SAVEDATA" / name) << "abc";
++
++            const uint32_t nameAddr = GUEST_STRING_AREA_START + 0x700;
++            auto list = [&](uint32_t mode)
++            {
++                writeGuestString(test.rdram.data(), nameAddr, "/SAVEDATA/*.dat");
++                clearContext(test.ctx);
++                setRegU32(test.ctx, 6, nameAddr);
++                setRegU32(test.ctx, 7, mode);
++                setRegU32(test.ctx, 8, 2u);
++                setRegU32(test.ctx, 9, GUEST_MC_TABLE_ADDR);
++                ps2_stubs::sceMcGetDir(test.rdram.data(), &test.ctx, nullptr);
++                int32_t cmd = 0;
++                return syncMc(test.rdram, &cmd);
++            };
++            const auto *entries = reinterpret_cast<const SceMcTblGetDir *>(test.rdram.data() + GUEST_MC_TABLE_ADDR);
++            t.Equals(list(0u), 2, "the first call should fill the table");
++            t.Equals(std::string(entries[0].entryName), std::string("a.dat"), "a listing should start with the first match");
++            t.Equals(list(1u), 1, "the next call should return what is left");
++            t.Equals(std::string(entries[0].entryName), std::string("c.dat"), "the next call should not repeat entries");
++            t.Equals(list(1u), 0, "a finished listing should return nothing");
++            t.Equals(list(0u), 2, "mode 0 should start again");
++        });
++
 +        tc.Run("sceMcGetDir only counts the matches when the limit is negative", [](TestCase &t)
 +        {
 +            TestContext test;

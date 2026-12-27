@@ -1,8 +1,9 @@
 {
   "title": "SpongeBob SquarePants: Creature from the Krusty Krab",
-  "status": "planned",
+  "status": "playable",
   "executable": "SLUS_213.91",
   "sha1": "7298c86deef044c575576a889ee14a20805771e3",
+  "largeMovies": true,
   "art": {
     "background": {
       "video": "VIDEOPS2/ATTRACT.PSS",

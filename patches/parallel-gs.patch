@@ -11,7 +11,7 @@ index 798e416..21202ac 100644
  target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
  target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..7418580 100644
+index ea00016..e8e6a70 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -12,6 +12,9 @@
@@ -62,7 +62,7 @@ index ea00016..7418580 100644
  	// Be quite conservative when we decide to attempt super sampled textures.
  	// This is mostly only useful in:
  	// - Correctly resolving per-pixel effects which use some form of pixel testing.
-@@ -1790,8 +1810,27 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1790,8 +1810,41 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
  		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
  
@@ -81,6 +81,20 @@ index ea00016..7418580 100644
 +				render_pass.held_images.push_back(std::move(larger));
 +				replaced = true;
 +			}
++			else if (psm == PSMCT32)
++			{
++				TextureReplacer::MovieView movie = replacer.find_movie(renderer.get_device(), uint32_t(ctx.tex0.desc.TBP0));
++				if (movie.image)
++				{
++					// The texture is one part of the picture. The neighboring pixels are the right ones to blend with at its edges.
++					info.view = &movie.image->get_view();
++					info.info.sizes = vec4(float(width), float(height), 1.0f / float(movie.game_width), 1.0f / float(movie.game_height));
++					info.info.bias = vec2(float(movie.column) / float(movie.game_width), 0.0f);
++					info.info.region = vec4(-16.0f, -16.0f, float(width) + 16.0f, float(height) + 16.0f);
++					render_pass.held_images.push_back(std::move(movie.image));
++					replaced = true;
++				}
++			}
 +		}
 +
  		info.info.arrayed = int(desc.samples > 1);
@@ -90,7 +104,7 @@ index ea00016..7418580 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -1811,6 +1850,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1811,6 +1864,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	return texture_index;
  }
  
@@ -137,7 +151,7 @@ index ea00016..7418580 100644
  void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
  {
  	if (!get_and_clear_dirty_flag(STATE_DIRTY_PRIM_TEMPLATE_BIT))
-@@ -2815,17 +2894,46 @@ void GSInterface::drawing_kick_append()
+@@ -2815,17 +2908,46 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -184,14 +198,17 @@ index ea00016..7418580 100644
  	prim_attr.bb = i16vec4(bb);
  
  	TRACE("Primitive", prim_attr);
-@@ -3015,6 +3123,17 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3015,6 +3137,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
  
 +		if (replacer.is_open())
 +		{
 +			auto &copy = transfer_state.copy;
-+			replacer.clear(dst_rect);
++			bool next_strip = copy.host_data_size_offset == 0 && copy.trxpos.desc.DSAX != 0 &&
++			                  replacer.continues_movie(uint32_t(copy.bitbltbuf.desc.DBP), copy.host_data, copy.host_data_size);
++			if (!next_strip)
++				replacer.clear(dst_rect);
 +			if (copy.host_data_size_offset == 0 && copy.host_data_size >= copy.host_data_size_required &&
 +			    copy.trxpos.desc.DSAX == 0 && copy.trxpos.desc.DSAY == 0)
 +			{
@@ -202,7 +219,7 @@ index ea00016..7418580 100644
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
  
-@@ -3205,6 +3324,8 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3341,8 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -212,7 +229,7 @@ index ea00016..7418580 100644
  		renderer.copy_vram(transfer_state.copy, dst_rect);
  		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..9d426b6 100644
+index 9f05da8..5285c7e 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -6,6 +6,7 @@
@@ -232,16 +249,18 @@ index 9f05da8..9d426b6 100644
  
  	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
  	// User is responsible for deinterlacing in whatever way is appropriate.
-@@ -255,6 +258,8 @@ public:
+@@ -255,6 +258,10 @@ public:
  	bool init(Vulkan::Device *device, const GSOptions &options);
  	void reset_context_state();
  
 +	// Uses the larger textures of a texture pack; an empty path stops using them.
 +	bool set_texture_pack(const std::string &path, uint32_t skipped_levels);
++	// Can be called from any thread.
++	void add_movie_picture(TextureReplacer::MoviePicture picture) { replacer.add_movie_picture(std::move(picture)); }
  	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
  	void set_debug_mode(const DebugMode &mode);
  	void set_hacks(const Hacks &hacks);
-@@ -320,6 +325,9 @@ private:
+@@ -320,6 +327,9 @@ private:
  
  	PageTracker tracker;
  	GSRenderer renderer;
@@ -771,10 +790,10 @@ index 0000000..1e5fbe8
 +}
 diff --git a/gs/texture_replacer.cpp b/gs/texture_replacer.cpp
 new file mode 100644
-index 0000000..091887c
+index 0000000..d71fda4
 --- /dev/null
 +++ b/gs/texture_replacer.cpp
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,326 @@
 +#include "texture_replacer.hpp"
 +#include "gs_registers.hpp"
 +#include "gs_util.hpp"
@@ -787,6 +806,8 @@ index 0000000..091887c
 +namespace ParallelGS
 +{
 +static constexpr uint32_t PackedType = 7;
++// Content that is a part of a movie picture: this, 24 bits of the picture's id, 16 bits of the column it starts at
++static constexpr uint64_t MovieContent = 0x4F544D0000000000ull;
 +
 +static uint64_t combine(uint64_t texture, uint64_t palette)
 +{
@@ -881,9 +902,25 @@ index 0000000..091887c
 +	}
 +}
 +
++// Reads the tag that the runtime writes into movie pictures, see tagMoviePicture()
++static uint64_t movie_content(const void *data, size_t size)
++{
++	auto *b = static_cast<const uint8_t *>(data);
++	if (size < 16 || b[0] != 0x4F || b[1] != 0x54 || b[2] != 0x4D || b[10] != 0x50 || b[12] != 0x49 || b[13] != 0x43 || b[14] != 0x54)
++		return 0;
++	return MovieContent | (uint64_t(b[4] | (b[5] << 8) | (b[6] << 16)) << 16) | uint64_t(b[8] | (b[9] << 8));
++}
++
++bool TextureReplacer::continues_movie(uint32_t base, const void *data, size_t size) const
++{
++	uint64_t content = movie_content(data, size), before = uploaded_at(base);
++	return content && (content >> 16) == (before >> 16) && (content & 0xFFFF) > (before & 0xFFFF);
++}
++
 +void TextureReplacer::upload(const PageRect &rect, uint32_t base, const void *data, size_t size)
 +{
-+	set_content(rect, base, content_hash(data, size));
++	uint64_t movie = movie_content(data, size);
++	set_content(rect, base, movie ? movie : content_hash(data, size));
 +}
 +
 +void TextureReplacer::unpacked(const PageRect &rect, uint32_t base, uint64_t hash)
@@ -935,6 +972,9 @@ index 0000000..091887c
 +	case PSMCT24:
 +		type = 1;
 +		break;
++	case PSMCT16:
++		type = 2;
++		break;
 +	case PSMT8:
 +		type = 3;
 +		palette = palettes[0] == palettes[15] ? palettes[0] : 0;
@@ -973,6 +1013,37 @@ index 0000000..091887c
 +		entry.data = {};
 +	}
 +	return entry.image;
++}
++
++void TextureReplacer::add_movie_picture(MoviePicture picture)
++{
++	std::lock_guard<std::mutex> holder{movie_lock};
++	if (movie_pictures.size() >= 8)
++		movie_pictures.erase(movie_pictures.begin());
++	movie_pictures.push_back(std::move(picture));
++}
++
++TextureReplacer::MovieView TextureReplacer::find_movie(Vulkan::Device &device, uint32_t tbp0)
++{
++	uint64_t content = uploaded_at(tbp0);
++	if ((content & 0xFFFFFF0000000000ull) != MovieContent)
++		return {};
++	uint32_t id = uint32_t(content >> 16) & 0xFFFFFF;
++	std::lock_guard<std::mutex> holder{movie_lock};
++	for (auto &picture : movie_pictures)
++	{
++		if (picture.id != id)
++			continue;
++		if (!picture.image && picture.pixels)
++		{
++			auto info = Vulkan::ImageCreateInfo::immutable_2d_image(picture.width, picture.height, VK_FORMAT_R8G8B8A8_UNORM);
++			Vulkan::ImageInitialData initial = { picture.pixels->data(), 0, 0 };
++			picture.image = device.create_image(info, &initial);
++			picture.pixels.reset();
++		}
++		return { picture.image, uint32_t(content) & 0xFFFF, picture.game_width, picture.game_height };
++	}
++	return {};
 +}
 +
 +void TextureReplacer::set_skipped_levels(uint32_t levels)
@@ -1051,16 +1122,17 @@ index 0000000..091887c
 +}
 diff --git a/gs/texture_replacer.hpp b/gs/texture_replacer.hpp
 new file mode 100644
-index 0000000..8274585
+index 0000000..b0f7c67
 --- /dev/null
 +++ b/gs/texture_replacer.hpp
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,123 @@
 +// Draws with larger versions of the game's textures, taken from a texture pack.
 +#pragma once
 +
 +#include "device.hpp"
 +#include "page_tracker.hpp"
 +#include <condition_variable>
++#include <memory>
 +#include <mutex>
 +#include <stdio.h>
 +#include <string>
@@ -1084,6 +1156,9 @@ index 0000000..8274585
 +	void clear(const PageRect &rect);
 +	// These blocks now hold exactly this upload, which starts at block base.
 +	void upload(const PageRect &rect, uint32_t base, const void *data, size_t size);
++	// This upload is the next strip of the movie picture that starts at base. The strips are 16 pixels wide, and a PageRect
++	// cannot tell those apart, so they must not clear each other.
++	bool continues_movie(uint32_t base, const void *data, size_t size) const;
 +	// The game drew a picture of the pack there, from its packed version.
 +	void unpacked(const PageRect &rect, uint32_t base, uint64_t hash);
 +	// What was uploaded there if that is a packed picture, or 0. Those have an index for each 2x2 pixels.
@@ -1099,6 +1174,23 @@ index 0000000..8274585
 +	};
 +	// Null if there is none, or if it is not loaded yet.
 +	Vulkan::ImageHandle find(Vulkan::Device &device, const Request &request);
++
++	// A larger version of a movie picture. The game's own has its id in the first pixels of each part it uploads.
++	struct MoviePicture
++	{
++		uint32_t id, width, height, game_width, game_height;
++		std::shared_ptr<const std::vector<uint8_t>> pixels;
++		Vulkan::ImageHandle image;
++	};
++	// Can be called from any thread.
++	void add_movie_picture(MoviePicture picture);
++	struct MovieView
++	{
++		Vulkan::ImageHandle image;
++		uint32_t column, game_width, game_height;
++	};
++	// Without an image if there is no movie picture there.
++	MovieView find_movie(Vulkan::Device &device, uint32_t tbp0);
 +
 +	// How many of the largest versions to leave out.
 +	void set_skipped_levels(uint32_t levels);
@@ -1144,6 +1236,8 @@ index 0000000..8274585
 +	std::vector<Entry> entries;
 +	std::unordered_map<uint64_t, uint32_t> lookup;
 +	uint32_t skipped_levels = 0;
++	std::mutex movie_lock;
++	std::vector<MoviePicture> movie_pictures;
 +
 +	FILE *file = nullptr;
 +	std::thread thread;

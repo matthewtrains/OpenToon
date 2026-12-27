@@ -74,6 +74,6 @@ function png(width, height, rgba) {
   const head = Buffer.alloc(13); head.writeUInt32BE(width, 0); head.writeUInt32BE(height, 4); head[8] = 8; head[9] = 6;
   return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
 }
-module.exports = { sections, textures, png };
+module.exports = { sections, textures, png, colours };
 
 if (require.main === module) { const fs = require('fs'), [, , file, out] = process.argv; fs.mkdirSync(out, { recursive: true }); for (const t of textures(fs.readFileSync(file))) { fs.writeFileSync(out + '/' + t.name.replace(/\.\w+$/, '.png'), png(t.width, t.height, t.rgba)); console.log(t.name, t.width + 'x' + t.height); } }

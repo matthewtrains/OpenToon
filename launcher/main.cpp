@@ -40,6 +40,7 @@ namespace
         std::string executable;
         std::string version; // of this program when it built the game
         bool textures = false; // the upscaled ones have been made
+        bool movies = false;   // and the movies
         HostSettings settings;
         fs::file_time_type settingsTime{};
         std::unique_ptr<Process> process = std::make_unique<Process>();
@@ -392,6 +393,7 @@ namespace
             const std::string json = readText(folder / "game.json");
             game.version = jsonText(json, "version");
             game.textures = fs::exists(folder / "textures.pack", error);
+            game.movies = fs::exists(folder / "movies", error);
             game.executable = fs::exists(folder / "game.exe", error) ? jsonText(json, "executable") : "";
             if (game.disc.empty() && !json.empty())
                 game.disc = widen(jsonText(json, "disc"));
@@ -724,7 +726,7 @@ namespace
             ImGui::EndGroup();
             place("Textures");
             if (game.textures)
-                changed |= ImGui::Checkbox("Upscaled textures", &set.upscaledTextures);
+                changed |= ImGui::Checkbox(game.movies ? "Upscaled textures and movies" : "Upscaled textures", &set.upscaledTextures);
             else
             {
                 ImGui::BeginDisabled(m_builder.running() || game.disc.empty() || game.process->running());
@@ -737,7 +739,7 @@ namespace
             {
                 place("");
                 ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
-                ImGui::TextColored(kGrey, "From your disc, once. Needs 2.5 GB of space while it works, 0.9 GB after.");
+                ImGui::TextColored(kGrey, "From your disc, once. Needs up to 5 GB of space while it works, up to 3 GB after.");
                 ImGui::PopTextWrapPos();
                 ImGui::EndGroup();
             }

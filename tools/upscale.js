@@ -15,6 +15,7 @@ const at4 = (x, y, w) => (((y >> 7) * (w >> 1) + (x >> 7)) * 8192 + (bits(y >> 4
 
 // The game stores 256 colours through a 32-bit picture and 16 colours through a 16-bit one, each a quarter of the pixels
 function uploaded(t) {
+  if (t.stored) return t.data; // stored the way it goes up
   if (t.type === 7) return uploaded({ type: 3, width: t.width / 2, height: t.height / 2, data: t.data }); // the PS2 then unpacks it by drawing
   if (t.type !== 3 && t.type !== 4) return t.data;
   const { width: w, height: h, data } = t, wide = Math.max(2, w >> 6), small = Math.max(1, w >> 7), memory = Buffer.alloc((Math.ceil(h / (t.type === 4 ? 128 : 64)) * Math.ceil(w / 128) + 1) * 8192), size = t.type === 3 ? 4 : 2, out = Buffer.alloc(w * h / 4 * size);
@@ -23,7 +24,7 @@ function uploaded(t) {
   return out;
 }
 function uploadedPalette(t) { // 256 colours go up as 16x16, with the middle rows of each 32 swapped
-  if (!t.palette || t.type === 7) return Buffer.alloc(0); if (t.type !== 3) return t.palette;
+  if (!t.palette || t.type === 7) return Buffer.alloc(0); if (t.type !== 3 || t.stored) return t.palette;
   const n = t.palette.length / 256, out = Buffer.alloc(t.palette.length); for (let i = 0; i < 256; i++) t.palette.copy(out, (i & ~24 | (i & 8) << 1 | (i & 16) >> 1) * n, i * n, i * n + n); return out;
 }
 
@@ -32,7 +33,8 @@ function pictures(iso, file) { // every texture of the disc, once
   const files = [], walk = (base, lba, size, name) => { const b = read(base + lba * 2048, size); for (let p = 0; p + 33 < b.length;) { if (!b[p]) { p = (Math.floor(p / 2048) + 1) * 2048; continue; } const l = b.readUInt32LE(p + 2), n = b.readUInt32LE(p + 10), id = b.toString('latin1', p + 33, p + 33 + b[p + 32]).split(';')[0]; if (b[p + 32] > 1 || b[p + 33] > 1) { if (b[p + 25] & 2) walk(base, l, n, name + id + '/'); else files.push({ name: name + id, at: base + l * 2048, size: n }); } p += b[p]; } };
   const root = base => { const v = read(base + 32768, 2048); walk(base, v.readUInt32LE(158), v.readUInt32LE(166), ''); };
   root(0); const inner = files.find(f => f.name === 'DATA.ISO'); if (inner) root(inner.at);
-  return { read, files: files.filter(f => /\.(TRB|TTL)$/i.test(f.name)) };
+  const packs = files.find(f => /ALLPAKS\.PS2$/i.test(f.name)); if (packs) return { read, all: files, files: require('./blitz.js').textureFiles(read, packs.at) };
+  return { read, all: files, files: files.filter(f => /\.(TRB|TTL)$/i.test(f.name)).map(f => ({ ...f, textures })) };
 }
 
 // Colours of see-through pixels are never seen, but they would bleed into the edges: spread the visible ones over them
@@ -97,7 +99,7 @@ function restore(big, original) {
   return big;
 }
 
-module.exports = { hash, uploaded, uploadedPalette, unpng, bc7 };
+module.exports = { hash, uploaded, uploadedPalette, unpng, bc7, pictures, places: { at8, at4, at16 } };
 const cores = () => Math.max(2, Math.min(12, os.cpus().length >> 1));
 const split = (job, data, each) => new Promise((done, fail) => { const n = cores(); let left = n; for (let i = 0; i < n; i++) new Worker(__filename, { workerData: { ...data, job, i, n } }).on('message', each).on('error', fail).on('exit', () => --left || done()); });
 const alpha = t => { for (let i = 3; i < t.rgba.length; i += 4) if (t.rgba[i] < 255) return true; return false; };
@@ -106,7 +108,7 @@ if (!isMainThread && workerData.job) {
   const { job, i, n, iso, work, list, model } = workerData;
   if (job === 'read') { // -> the pictures the upscaler gets
     const disc = pictures(iso), seen = new Set();
-    for (let k = i; k < disc.files.length; k += n) for (const t of (() => { try { return textures(disc.read(disc.files[k].at, disc.files[k].size)); } catch { return []; } })()) {
+    for (let k = i; k < disc.files.length; k += n) for (const t of (() => { try { return disc.files[k].textures(disc.read(disc.files[k].at, disc.files[k].size)); } catch { return []; } })()) {
       const a = hash(uploaded(t)), b = hash(uploadedPalette(t)), id = [...a, ...b].map(v => v.toString(16).padStart(8, '0')).join(''); if (seen.has(id)) continue; seen.add(id);
       const wrapX = repeats(t.rgba, t.width, t.height, true), wrapY = repeats(t.rgba, t.width, t.height, false), see = alpha(t), file = `${work}/in/${id}.png`; if (fs.existsSync(file)) { parentPort.postMessage({ id }); continue; }
       const solid = Buffer.from(see ? spread(t.rgba, t.width, t.height) : t.rgba); for (let q = 3; q < solid.length; q += 4) solid[q] = 255; const c = bordered(solid, t.width, t.height, wrapX, wrapY);

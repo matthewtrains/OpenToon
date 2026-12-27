@@ -1,7 +1,8 @@
 // node port.js <disc.iso> <work folder>: makes the PC version of a game from the player's own disc image.
 // node port.js <disc.iso>              : only says which game it is.
 // node port.js <disc.iso> --art <work folder>: takes the launcher's pictures from the disc, to <work folder>/art/<game>/.
-// node port.js <disc.iso> --textures <work folder>: makes the upscaled textures, <work folder>/games/<game>/textures.pack.
+// node port.js <disc.iso> --textures <work folder>: makes the upscaled textures, <work folder>/games/<game>/textures.pack,
+//                                          and movies, <work folder>/games/<game>/movies/, for the games that can show them ("largeMovies" in game.json).
 // node port.js --launcher <work folder>: builds the launcher, OpenToon.exe, next to tools/.
 // The result is <work folder>/games/<game>/. Lines for the launcher: "@game <folder>", "@step <n>/<total> <text>",
 // "@progress <0..1>", "@error <text>", "@done <folder>". Everything else is detail for the log.
@@ -152,15 +153,21 @@ async function port(game, disc, work) {
 const upscaler = { url: 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip', // BSD licence
   files: { 'realesrgan-ncnn-vulkan.exe': '07e49f7cbb4ede01ae4dd4c399d3a7e5846e3d2085c3128eff881e55cb7b1a0c', 'models/realesr-animevideov3-x4.bin': '548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d', 'models/realesr-animevideov3-x4.param': '850a248e7c14c27e5bd8cf7265113a9441036a7db63963bb8aa5169d788a435e' } };
 async function makeTextures(game, work) {
+  const steps = game.largeMovies ? 4 : 3;
   const tool = path.join(work, 'upscaler', 'realesrgan'), out = path.join(work, 'games', game.folder), temp = path.join(work, 'build', game.folder, 'textures');
   const right = folder => Object.entries(upscaler.files).every(([f, sum]) => fs.existsSync(path.join(folder, f)) && crypto.createHash('sha256').update(fs.readFileSync(path.join(folder, f))).digest('hex') === sum);
   if (!right(tool)) {
-    say('@step 2/3 Getting the upscaler'); const part = tool + '.part', zip = part + '.zip'; fs.rmSync(part, { recursive: true, force: true }); fs.mkdirSync(part, { recursive: true });
+    say(`@step 2/${steps} Getting the upscaler`); const part = tool + '.part', zip = part + '.zip'; fs.rmSync(part, { recursive: true, force: true }); fs.mkdirSync(part, { recursive: true });
     const r = await fetch(upscaler.url).catch(() => null); if (!r || !r.ok) throw new Problem('The upscaler, Real-ESRGAN, could not be downloaded.'); fs.writeFileSync(zip, Buffer.from(await r.arrayBuffer()));
     await run(path.join(process.env.SystemRoot || 'C:/Windows', 'System32/tar.exe'), ['-xf', zip, '-C', part], { failure: 'The upscaler could not be unpacked.' }); fs.unlinkSync(zip);
     if (!right(part)) throw new Problem('The upscaler that was downloaded is not the expected version.'); fs.rmSync(tool, { recursive: true, force: true }); fs.renameSync(part, tool);
   }
-  say('@step 3/3 Upscaling the textures'); say('@progress 0'); fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(out, { recursive: true });
+  if (game.largeMovies) { // first, because the launcher takes the texture pack as the sign that everything is there
+    const pieces = path.join(work, 'build', game.folder, 'movies'); say('@step 3/4 Upscaling the movies'); say('@progress 0');
+    await run(process.execPath, [path.join(__dirname, 'movies.js'), iso, path.join(out, 'movies'), pieces, tool, ffmpegProgram(work)], { failure: 'The upscaled movies could not be made.' }); fs.rmSync(pieces, { recursive: true, force: true });
+  }
+  say(`@step ${steps}/${steps} Upscaling the textures`); say('@progress 0');
   await run(process.execPath, [path.join(__dirname, 'upscale.js'), iso, path.join(out, 'textures.pack'), temp, tool], { failure: 'The upscaled textures could not be made.' });
   fs.rmSync(temp, { recursive: true, force: true }); say('@done', out);
 }
@@ -170,7 +177,7 @@ process.on('SIGTERM', () => { if (child) child.kill(); process.exit(1); });
   try {
     if (!iso) throw new Problem('Usage: node port.js <disc.iso> <work folder>');
     if (iso === '--launcher' && workArg) return await buildLauncher(path.resolve(workArg));
-    if (workArg && workArg !== '--art') say(workArg === '--textures' ? '@step 1/3 Checking the disc' : '@step 1/7 Checking the disc and the compiler'); const disc = readDisc(iso), game = findGame(disc); say('@game', game.folder);
+    if (workArg && !workArg.startsWith('--')) say('@step 1/7 Checking the disc and the compiler'); const disc = readDisc(iso), game = findGame(disc); if (workArg === '--textures') say(`@step 1/${game.largeMovies ? 4 : 3} Checking the disc`); say('@game', game.folder);
     if (workArg === '--art') { const work = path.resolve(artWork); require('./art.js').makeArt(iso, path.join(root, 'games', game.folder), path.join(work, 'art', game.folder), ffmpegProgram(work)); return; }
     if (game.status !== 'playable' && !process.env.OPENTOON_DEV) throw new Problem(`${game.title} is recognized, but there is no PC version of it yet.`);
     if (workArg === '--textures') return await makeTextures(game, path.resolve(artWork));
