@@ -23,3 +23,6 @@ imgui.ini
 
 # Where a test window was left
 /dev/window.ini
+
+# Recorded drives and the videos made from them
+/recordings/

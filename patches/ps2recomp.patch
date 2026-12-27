@@ -1903,6 +1903,31 @@ index 0000000..aec8208
 +const char *hostWindowTitle();
 +
 +#endif
+diff --git a/ps2xRuntime/include/runtime/input_track.h b/ps2xRuntime/include/runtime/input_track.h
+new file mode 100644
+index 0000000..9a2f5e1
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/input_track.h
+@@ -0,0 +1,19 @@
++#ifndef INPUT_TRACK_H
++#define INPUT_TRACK_H
++
++#include <cstdint>
++
++// Player 1's input, kept picture by picture, so that a run can be shown again exactly as it was played.
++// PS2X_RECORD=<file> writes one, PS2X_REPLAY=<file> plays one; with both and PS2X_RECORD_FROM=<picture> the player takes
++// over from the old one at that picture. The game's overrides say when it starts and when a
++// new picture does; they also have to give every picture the same length.
++namespace input_track
++{
++    bool wanted();              // one of the two settings is there
++    bool running();
++    void start();
++    void nextPicture();         // reads the input (or the file) for the picture that begins now
++    uint32_t picture();         // counted from 0
++}
++
++#endif
 diff --git a/ps2xRuntime/include/runtime/large_movie.h b/ps2xRuntime/include/runtime/large_movie.h
 new file mode 100644
 index 0000000..6583a1e
@@ -4278,15 +4303,17 @@ index 9281d5f..1ee26bd 100644
  
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
 new file mode 100644
-index 0000000..2f08e90
+index 0000000..0a8ac1a
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,664 @@
 +#include "runtime/gs/gs_stream_renderer.h"
 +
 +#if PS2X_HAS_PARALLEL_GS
 +#include "runtime/ps2_memory.h"
 +#include "runtime/ps2_profiler.h"
++#include "runtime/input_track.h"
++#include "../ps2_audio_stream.h"
 +
 +#include "gs_interface.hpp"
 +#include "context.hpp"
@@ -4343,9 +4370,73 @@ index 0000000..2f08e90
 +
 +    struct VSyncRegisters
 +    {
-+        uint64_t pmode, smode1, smode2, syncv, dispfb1, display1, dispfb2, display2, extbuf, extdata, extwrite, bgcolor, tick, pad;
++        uint64_t pmode, smode1, smode2, syncv, dispfb1, display1, dispfb2, display2, extbuf, extdata, extwrite, bgcolor, tick, film;
 +    };
 +    static_assert(sizeof(VSyncRegisters) % 16u == 0u);
++
++    // For making videos: PS2X_FILM=<command> starts that command and gives it every new picture of a recorded or replayed run
++    // (see input_track.h) as RGBA, none left out and none twice; the game waits if it cannot keep up. PS2X_FILM_FROM=<picture>
++    // is the first one. PS2X_FILM_LOG=<file> gets a line for each: the picture, and how much sound had been made by then.
++    class Film
++    {
++    public:
++        ~Film()
++        {
++#ifdef _WIN32
++            if (m_command)
++                _pclose(m_command);
++#endif
++            if (m_log)
++                std::fclose(m_log);
++        }
++
++        static bool wanted()
++        {
++            static const bool result = std::getenv("PS2X_FILM") != nullptr;
++            return result;
++        }
++
++        // What the vblank carries with it: 0, or the picture plus one and the sound so far.
++        static uint64_t mark()
++        {
++            static const uint32_t from = std::getenv("PS2X_FILM_FROM") ? static_cast<uint32_t>(std::atoi(std::getenv("PS2X_FILM_FROM"))) : 0u;
++            static uint32_t last = UINT32_MAX;
++            if (!wanted() || !input_track::running() || input_track::picture() < from || input_track::picture() == last)
++                return 0u;
++            last = input_track::picture();
++            return (static_cast<uint64_t>(input_track::picture()) + 1u) << 32u | static_cast<uint32_t>(spu2AudioPushedFrames());
++        }
++
++        void add(uint64_t mark, const void *pixels, uint32_t width, uint32_t height)
++        {
++            if (mark == 0u)
++                return;
++#ifdef _WIN32
++            if (!m_started)
++            {
++                m_started = true;
++                m_width = width;
++                m_height = height;
++                m_command = _popen(std::getenv("PS2X_FILM"), "wb");
++                if (const char *log = std::getenv("PS2X_FILM_LOG"))
++                    m_log = std::fopen(log, "w");
++                std::fprintf(stderr, "[film] %ux%u from picture %u\n", width, height, static_cast<uint32_t>(mark >> 32u) - 1u);
++            }
++            if (!m_command || width != m_width || height != m_height)
++                return;
++            std::fwrite(pixels, 4u, static_cast<size_t>(width) * height, m_command);
++            if (m_log)
++                std::fprintf(m_log, "%u %u\n", static_cast<uint32_t>(mark >> 32u) - 1u, static_cast<uint32_t>(mark));
++#else
++            (void)pixels, (void)width, (void)height;
++#endif
++        }
++
++    private:
++        std::FILE *m_command = nullptr, *m_log = nullptr;
++        bool m_started = false;
++        uint32_t m_width = 0u, m_height = 0u;
++    };
 +
 +    class GSGpuRenderer final : public GSStreamRenderer
 +    {
@@ -4440,6 +4531,7 @@ index 0000000..2f08e90
 +            Vulkan::Fence fence;
 +            uint32_t width = 0u;
 +            uint32_t height = 0u;
++            uint64_t film = 0u;
 +        };
 +        struct Picture
 +        {
@@ -4453,6 +4545,7 @@ index 0000000..2f08e90
 +        void FetchPictures()
 +        {
 +            Util::register_thread_index(0);
++            Film film;
 +            std::unique_lock<std::mutex> lock(m_frameMutex);
 +            for (;;)
 +            {
@@ -4461,6 +4554,7 @@ index 0000000..2f08e90
 +                    return;
 +                Frame frame = std::move(m_frames.front());
 +                m_frames.pop_front();
++                m_frameTaken.notify_one();
 +                Picture picture;
 +                if (!m_spare.empty())
 +                {
@@ -4475,6 +4569,7 @@ index 0000000..2f08e90
 +                picture.pixels.resize(static_cast<size_t>(frame.width) * frame.height * 4u);
 +                const void *mapped = m_device->map_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
 +                std::memcpy(picture.pixels.data(), mapped, picture.pixels.size());
++                film.add(frame.film, picture.pixels.data(), picture.width, picture.height);
 +                m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
 +                frame = {};
 +
@@ -4524,11 +4619,12 @@ index 0000000..2f08e90
 +            if (tick == m_lastTick)
 +                return;
 +            m_lastTick = tick;
-+            const VSyncRegisters v{m_regs->pmode, m_regs->smode1, m_regs->smode2, m_regs->syncv, m_regs->dispfb1, m_regs->display1,
++            VSyncRegisters v{m_regs->pmode, m_regs->smode1, m_regs->smode2, m_regs->syncv, m_regs->dispfb1, m_regs->display1,
 +                                   m_regs->dispfb2, m_regs->display2, m_regs->extbuf, m_regs->extdata, m_regs->extwrite, m_regs->bgcolor, tick, 0u};
 +            // Most games show a new picture by pointing the display at another buffer. Some always show the same one and
 +            // copy each finished picture there: when no buffer changed for a second, every vblank with new drawing counts.
 +            const bool switched = v.dispfb1 != m_shownBuffer1 || v.dispfb2 != m_shownBuffer2;
++            v.film = Film::mark();
 +            m_vblanksSinceSwitch = switched ? 0u : m_vblanksSinceSwitch + 1u;
 +            if (switched || (m_vblanksSinceSwitch > 60u && m_drawnSinceVblank))
 +                m_gameFrames.fetch_add(1u, std::memory_order_relaxed);
@@ -4790,6 +4886,7 @@ index 0000000..2f08e90
 +            if (result.image)
 +            {
 +                Frame frame;
++                frame.film = v.film;
 +                frame.width = result.image->get_width();
 +                frame.height = result.image->get_height();
 +                Vulkan::BufferCreateInfo bufferInfo{};
@@ -4804,7 +4901,9 @@ index 0000000..2f08e90
 +                m_device->submit(cmd, &frame.fence);
 +                m_device->flush_frame();
 +                {
-+                    std::lock_guard<std::mutex> lock(m_frameMutex);
++                    std::unique_lock<std::mutex> lock(m_frameMutex);
++                    if (Film::wanted())
++                        m_frameTaken.wait(lock, [this]() { return m_frames.size() < kMaxWaitingPictures; });
 +                    if (m_frames.size() >= kMaxWaitingPictures)
 +                        m_frames.pop_front();
 +                    m_frames.push_back(std::move(frame));
@@ -4845,6 +4944,7 @@ index 0000000..2f08e90
 +
 +        std::mutex m_frameMutex;
 +        std::condition_variable m_frameReady;
++        std::condition_variable m_frameTaken;
 +        std::condition_variable m_pictureReady;
 +        static constexpr size_t kMaxWaitingPictures = 2u; // the oldest is left out when showing them falls behind
 +        std::deque<Frame> m_frames;                       // handed to the GPU
@@ -6128,13 +6228,16 @@ index eeb72bc..64c62e2 100644
          }
      }
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f14..ac6666c 100644
+index 8590f14..4399d17 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
-@@ -1,6 +1,18 @@
+@@ -1,6 +1,21 @@
  #include "runtime/ps2_pad.h"
++#include "runtime/input_track.h"
  #include "ps2_host_backend.h"
 +#include "ps2_log.h"
++#include <cstdio>
++#include <array>
 +#include <algorithm>
 +#include <atomic>
 +#include <cmath>
@@ -6150,7 +6253,7 @@ index 8590f14..ac6666c 100644
  
  namespace
  {
-@@ -23,103 +35,183 @@ namespace
+@@ -23,9 +38,227 @@ namespace
      constexpr uint16_t PAD_L1 = 0x0400u;
      constexpr uint16_t PAD_R2 = 0x0200u;
      constexpr uint16_t PAD_L2 = 0x0100u;
@@ -6278,15 +6381,108 @@ index 8590f14..ac6666c 100644
 +    const int gamepad = hostGamepadForPort(port);
 +    logGamepadChange(port, gamepad);
 +    return port == 0 || gamepad >= 0;
++}
++
++namespace
++{
++    struct Track
++    {
++        std::FILE *replay = nullptr, *record = nullptr;
++        bool started = false;
++        uint32_t handOver = UINT32_MAX; // with both files: the picture from which the player drives
++        bool running = false;
++        uint32_t picture = 0;
++        std::array<uint8_t, 6> now{}; // buttons and sticks, as readState gives them from its third byte on
++    };
++
++    Track &track()
++    {
++        static Track result;
++        return result;
++    }
++
++    bool readDevices(int port, uint8_t *data, size_t size, bool analog);
++}
++
++bool input_track::wanted()
++{
++    static const bool result = std::getenv("PS2X_RECORD") != nullptr || std::getenv("PS2X_REPLAY") != nullptr;
++    return result;
++}
++
++bool input_track::running() { return track().running; }
++uint32_t input_track::picture() { return track().picture; }
++
++void input_track::start()
++{
++    Track &t = track();
++    if (t.started || !wanted())
++        return;
++    t.started = true;
++    const char *const replay = std::getenv("PS2X_REPLAY"), *const record = std::getenv("PS2X_RECORD");
++    if (replay && !(t.replay = std::fopen(replay, "rb")))
++        std::fprintf(stderr, "[track] cannot open %s\n", replay);
++    if (record && !(t.record = std::fopen(record, "wb")))
++        std::fprintf(stderr, "[track] cannot open %s\n", record);
++    if (const char *const from = std::getenv("PS2X_RECORD_FROM"); from && record)
++        t.handOver = static_cast<uint32_t>(std::atoi(from));
++    t.running = t.replay || t.record;
++    t.picture = UINT32_MAX;
++    nextPicture();
++}
++
++void input_track::nextPicture()
++{
++    Track &t = track();
++    if (!t.running)
++        return;
++    ++t.picture;
++    if (t.replay && (t.picture >= t.handOver || std::fread(t.now.data(), 1, t.now.size(), t.replay) != t.now.size()))
++    {
++        std::fclose(t.replay);
++        t.replay = nullptr;
++        std::fprintf(stderr, "[track] played %u pictures\n", t.picture);
++        if (!t.record)
++        {
++            t.running = false;
++            return;
++        }
++    }
++    if (!t.replay)
++    {
++        uint8_t data[32];
++        if (readDevices(0, data, sizeof(data), true))
++            std::memcpy(t.now.data(), data + 2, t.now.size());
++    }
++    if (t.record)
++    {
++        std::fwrite(t.now.data(), 1, t.now.size(), t.record);
++        if (t.picture % 60u == 0u)
++            std::fflush(t.record);
++    }
  }
  
 -bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
 +bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size, bool analog)
- {
--    if (!data || size < 32)
++{
 +    if (!data || size < 32 || !isConnected(port))
++        return false;
++    if (port != 0 || !input_track::running())
++        return readDevices(port, data, size, analog);
++    std::memset(data, 0, 32);
++    data[0] = 0x01;
++    data[1] = kPadAnalogMarker;
++    std::memcpy(data + 2, track().now.data(), track().now.size());
++    return true;
++}
++
++namespace
++{
++bool readDevices(int port, uint8_t *data, size_t size, bool analog)
+ {
+     if (!data || size < 32)
          return false;
- 
+@@ -33,93 +266,50 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
      std::memset(data, 0, 32);
      data[0] = 0x01;
      data[1] = kPadAnalogMarker;
@@ -6417,6 +6613,7 @@ index 8590f14..ac6666c 100644
 +    data[3] = static_cast<uint8_t>((~held >> 8) & 0xFF);
      return true;
  }
++}
 diff --git a/ps2xRuntime/src/lib/ps2_profiler.cpp b/ps2xRuntime/src/lib/ps2_profiler.cpp
 new file mode 100644
 index 0000000..8e739d6
