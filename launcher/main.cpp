@@ -41,6 +41,7 @@ namespace
         std::string version; // of this program when it built the game
         bool textures = false; // the upscaled ones have been made
         bool movies = false;   // and the movies
+        bool enhanced = false; // the game has an Enhanced preset, and its textures have been made
         HostSettings settings;
         fs::file_time_type settingsTime{};
         std::unique_ptr<Process> process = std::make_unique<Process>();
@@ -394,6 +395,7 @@ namespace
             game.version = jsonText(json, "version");
             game.textures = fs::exists(folder / "textures.pack", error);
             game.movies = fs::exists(folder / "movies", error);
+            game.enhanced = fs::exists(folder / "enhanced.pack", error);
             game.executable = fs::exists(folder / "game.exe", error) ? jsonText(json, "executable") : "";
             if (game.disc.empty() && !json.empty())
                 game.disc = widen(jsonText(json, "disc"));
@@ -727,7 +729,13 @@ namespace
             place("Textures");
             if (game.textures)
                 changed |= ImGui::Checkbox(game.movies ? "Upscaled textures and movies" : "Upscaled textures", &set.upscaledTextures);
-            else
+            if (game.textures && game.enhanced)
+            {
+                ImGui::BeginDisabled(!set.upscaledTextures);
+                changed |= ImGui::Checkbox("Enhanced graphics (first level, in progress)", &set.enhanced);
+                ImGui::EndDisabled();
+            }
+            if (!game.textures)
             {
                 ImGui::BeginDisabled(m_builder.running() || game.disc.empty() || game.process->running());
                 if (ImGui::Button("Make upscaled textures", {width, 0.0f}))

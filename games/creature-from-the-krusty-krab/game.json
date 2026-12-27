@@ -4,6 +4,7 @@
   "executable": "SLUS_213.91",
   "sha1": "7298c86deef044c575576a889ee14a20805771e3",
   "largeMovies": true,
+  "enhanced": true,
   "art": {
     "background": {
       "video": "VIDEOPS2/ATTRACT.PSS",

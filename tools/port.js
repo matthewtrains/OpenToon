@@ -169,6 +169,7 @@ async function makeTextures(game, work) {
   }
   say(`@step ${steps}/${steps} Upscaling the textures`); say('@progress 0');
   await run(process.execPath, [path.join(__dirname, 'upscale.js'), iso, path.join(out, 'textures.pack'), temp, tool], { failure: 'The upscaled textures could not be made.' });
+  if (game.enhanced) await run(process.execPath, [path.join(__dirname, 'enhance.js'), iso, path.join(out, 'enhanced.pack')], { failure: 'The Enhanced textures could not be made.' });
   fs.rmSync(temp, { recursive: true, force: true }); say('@done', out);
 }
 

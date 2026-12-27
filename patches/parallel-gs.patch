@@ -11,7 +11,7 @@ index 798e416..21202ac 100644
  target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
  target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..e8e6a70 100644
+index ea00016..3d60545 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -12,6 +12,9 @@
@@ -24,17 +24,18 @@ index ea00016..e8e6a70 100644
  GSInterface::GSInterface()
  	: tracker(*this), renderer(tracker)
  {
-@@ -62,6 +65,17 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
+@@ -62,6 +65,18 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
  	return true;
  }
  
-+bool GSInterface::set_texture_pack(const std::string &path, uint32_t skipped_levels)
++bool GSInterface::set_texture_pack(const std::string &path, uint32_t skipped_levels, bool enhanced)
 +{
 +	// The pack stays open, and keeps following the uploads, so that it can be turned on again at any time.
 +	if (!path.empty() && !replacer.open(path))
 +		return false;
 +	replace_textures = !path.empty();
 +	replacer.set_skipped_levels(skipped_levels);
++	replacer.set_enhanced(enhanced);
 +	mark_texture_state_dirty();
 +	return true;
 +}
@@ -42,7 +43,7 @@ index ea00016..e8e6a70 100644
  void GSInterface::set_super_sampling_rate(SuperSampling super_sampling,
                                            bool ordered_grid, bool super_sampled_textures_)
  {
-@@ -602,6 +616,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+@@ -602,6 +617,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
  		flush_pending_transfer(true);
  	}
  
@@ -52,7 +53,7 @@ index ea00016..e8e6a70 100644
  	PageRectCLUT page = {};
  	uint32_t palette_width, palette_height;
  
-@@ -1592,6 +1609,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1592,6 +1610,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  
  	update_texture_page_rects();
  
@@ -62,7 +63,7 @@ index ea00016..e8e6a70 100644
  	// Be quite conservative when we decide to attempt super sampled textures.
  	// This is mostly only useful in:
  	// - Correctly resolving per-pixel effects which use some form of pixel testing.
-@@ -1790,8 +1810,41 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1790,8 +1811,41 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
  		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
  
@@ -104,7 +105,7 @@ index ea00016..e8e6a70 100644
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
-@@ -1811,6 +1864,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1811,6 +1865,46 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	return texture_index;
  }
  
@@ -151,7 +152,7 @@ index ea00016..e8e6a70 100644
  void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
  {
  	if (!get_and_clear_dirty_flag(STATE_DIRTY_PRIM_TEMPLATE_BIT))
-@@ -2815,17 +2908,46 @@ void GSInterface::drawing_kick_append()
+@@ -2815,17 +2909,46 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -198,7 +199,7 @@ index ea00016..e8e6a70 100644
  	prim_attr.bb = i16vec4(bb);
  
  	TRACE("Primitive", prim_attr);
-@@ -3015,6 +3137,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3015,6 +3138,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
  
@@ -219,7 +220,7 @@ index ea00016..e8e6a70 100644
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
  
-@@ -3205,6 +3341,8 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3342,8 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -229,7 +230,7 @@ index ea00016..e8e6a70 100644
  		renderer.copy_vram(transfer_state.copy, dst_rect);
  		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..5285c7e 100644
+index 9f05da8..ee4d8ab 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -6,6 +6,7 @@
@@ -254,7 +255,7 @@ index 9f05da8..5285c7e 100644
  	void reset_context_state();
  
 +	// Uses the larger textures of a texture pack; an empty path stops using them.
-+	bool set_texture_pack(const std::string &path, uint32_t skipped_levels);
++	bool set_texture_pack(const std::string &path, uint32_t skipped_levels, bool enhanced);
 +	// Can be called from any thread.
 +	void add_movie_picture(TextureReplacer::MoviePicture picture) { replacer.add_movie_picture(std::move(picture)); }
  	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
@@ -790,10 +791,10 @@ index 0000000..1e5fbe8
 +}
 diff --git a/gs/texture_replacer.cpp b/gs/texture_replacer.cpp
 new file mode 100644
-index 0000000..d71fda4
+index 0000000..20e79f3
 --- /dev/null
 +++ b/gs/texture_replacer.cpp
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,344 @@
 +#include "texture_replacer.hpp"
 +#include "gs_registers.hpp"
 +#include "gs_util.hpp"
@@ -844,15 +845,27 @@ index 0000000..d71fda4
 +	}
 +	if (file)
 +		fclose(file);
++	if (enhanced_file)
++		fclose(enhanced_file);
 +}
 +
 +bool TextureReplacer::open(const std::string &path)
 +{
 +	if (file)
 +		return true;
++	file = read_list(path, lookup);
++	if (!file)
++		return false;
++	enhanced_file = read_list(path.substr(0, path.find_last_of("/\\") + 1) + "enhanced.pack", enhanced_lookup);
++	thread = std::thread(&TextureReplacer::read_loop, this);
++	return true;
++}
++
++FILE *TextureReplacer::read_list(const std::string &path, std::unordered_map<uint64_t, uint32_t> &numbers)
++{
 +	FILE *f = fopen(path.c_str(), "rb");
 +	if (!f)
-+		return false;
++		return nullptr;
 +
 +	uint32_t head[4];
 +	std::vector<FileEntry> list;
@@ -866,20 +879,20 @@ index 0000000..d71fda4
 +	{
 +		LOGE("Not a texture pack: %s\n", path.c_str());
 +		fclose(f);
-+		return false;
++		return nullptr;
 +	}
 +
-+	entries.resize(list.size());
++	size_t first = entries.size();
++	entries.resize(first + list.size());
 +	for (size_t i = 0; i < list.size(); i++)
 +	{
 +		auto &e = list[i];
-+		entries[i].file = e;
-+		entries[i].state = State::OnDisk;
-+		lookup[combine((uint64_t(e.key[0]) << 32) | e.key[1], (uint64_t(e.key[2]) << 32) | e.key[3])] = uint32_t(i);
++		entries[first + i].file = e;
++		entries[first + i].source = f;
++		entries[first + i].state = State::OnDisk;
++		numbers[combine((uint64_t(e.key[0]) << 32) | e.key[1], (uint64_t(e.key[2]) << 32) | e.key[3])] = uint32_t(first + i);
 +	}
-+	file = f;
-+	thread = std::thread(&TextureReplacer::read_loop, this);
-+	return true;
++	return f;
 +}
 +
 +void TextureReplacer::clear(const PageRect &rect)
@@ -989,9 +1002,14 @@ index 0000000..d71fda4
 +	if (!palette)
 +		return {};
 +
-+	auto itr = lookup.find(combine(texture, palette));
-+	if (itr == lookup.end())
-+		return {};
++	uint64_t key = combine(texture, palette);
++	auto itr = enhanced ? enhanced_lookup.find(key) : enhanced_lookup.end();
++	if (itr == enhanced_lookup.end())
++	{
++		itr = lookup.find(key);
++		if (itr == lookup.end())
++			return {};
++	}
 +	auto &entry = entries[itr->second];
 +	bool unpacked = entry.file.type == PackedType && type <= 1;
 +	if ((entry.file.type != type && !unpacked) || entry.file.width != request.width || entry.file.height != request.height)
@@ -1104,15 +1122,16 @@ index 0000000..d71fda4
 +		uint32_t index = queue.back();
 +		queue.pop_back();
 +		auto where = entries[index].file;
++		FILE *source = entries[index].source;
 +		holder.unlock();
 +
 +		std::vector<uint8_t> data(where.size);
 +#ifdef _WIN32
-+		bool ok = _fseeki64(file, int64_t(where.offset), SEEK_SET) == 0;
++		bool ok = _fseeki64(source, int64_t(where.offset), SEEK_SET) == 0;
 +#else
-+		bool ok = fseeko(file, off_t(where.offset), SEEK_SET) == 0;
++		bool ok = fseeko(source, off_t(where.offset), SEEK_SET) == 0;
 +#endif
-+		ok = ok && fread(data.data(), 1, data.size(), file) == data.size();
++		ok = ok && fread(data.data(), 1, data.size(), source) == data.size();
 +
 +		holder.lock();
 +		entries[index].data = std::move(data);
@@ -1122,10 +1141,10 @@ index 0000000..d71fda4
 +}
 diff --git a/gs/texture_replacer.hpp b/gs/texture_replacer.hpp
 new file mode 100644
-index 0000000..b0f7c67
+index 0000000..56b4fd1
 --- /dev/null
 +++ b/gs/texture_replacer.hpp
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,128 @@
 +// Draws with larger versions of the game's textures, taken from a texture pack.
 +#pragma once
 +
@@ -1147,7 +1166,9 @@ index 0000000..b0f7c67
 +{
 +public:
 +	~TextureReplacer();
++	// Also opens enhanced.pack next to it, if there is one: textures of the same kind, which come first when that is on.
 +	bool open(const std::string &path);
++	void set_enhanced(bool enable) { enhanced = enable; }
 +	bool is_open() const { return file != nullptr; }
 +
 +	static uint64_t content_hash(const void *data, size_t size);
@@ -1229,17 +1250,20 @@ index 0000000..b0f7c67
 +	struct Entry
 +	{
 +		FileEntry file;
++		FILE *source;
 +		State state;
 +		std::vector<uint8_t> data;
 +		Vulkan::ImageHandle image;
 +	};
 +	std::vector<Entry> entries;
-+	std::unordered_map<uint64_t, uint32_t> lookup;
++	std::unordered_map<uint64_t, uint32_t> lookup, enhanced_lookup;
++	bool enhanced = false;
++	FILE *read_list(const std::string &path, std::unordered_map<uint64_t, uint32_t> &numbers);
 +	uint32_t skipped_levels = 0;
 +	std::mutex movie_lock;
 +	std::vector<MoviePicture> movie_pictures;
 +
-+	FILE *file = nullptr;
++	FILE *file = nullptr, *enhanced_file = nullptr;
 +	std::thread thread;
 +	std::mutex lock;
 +	std::condition_variable cond;
