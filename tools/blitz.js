@@ -14,6 +14,7 @@ function index(read, base, unit) {
   }
   return files;
 }
+const isFont = f => f.kind === 1 && f.sub === 4 && /font$/.test(f.name);
 const isTexture = f => f.kind === 1 && f.sub === 0 && f.size > 320 && !f.name.includes('.');
 
 // The pixels are stored the way they go to the graphics memory: as a 32-bit picture that is then read with 16, 8 or 4 bits.
@@ -41,9 +42,12 @@ function textures(b, name) {
   return out;
 }
 
+// A list of the letters, with 8 bytes for each, and then a texture
+function fontTextures(b, name) { const start = b.readUInt32LE(40), count = b.readUInt32LE(48); return start === 64 + count * 8 ? textures(b.subarray(start), name).map(t => ({ ...t, letters: true })) : []; }
+
 // Every texture file of the disc once; the same ones are in many packs
 function textureFiles(read, base) {
-  const known = new Map(); for (const pack of index(read, base, 2048)) for (const f of index(read, pack.at, 16)) if (isTexture(f) && !known.has(f.id + f.name)) known.set(f.id + f.name, { ...f, textures: b => textures(b, f.name) });
+  const known = new Map(); for (const pack of index(read, base, 2048)) for (const f of index(read, pack.at, 16)) if ((isTexture(f) || isFont(f)) && !known.has(f.id + f.name)) known.set(f.id + f.name, { ...f, textures: b => (isFont(f) ? fontTextures : textures)(b, f.name) });
   return [...known.values()];
 }
 

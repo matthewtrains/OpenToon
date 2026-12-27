@@ -57,7 +57,7 @@ namespace
             text = "ASPECT RATIO: " + (s.aspect == "auto" ? std::string("AUTO") : s.aspect);
             break;
         case Resolution:
-            text = "RESOLUTION: " + std::to_string(s.resolution) + "X";
+            text = s.resolution >= 6 ? "RESOLUTION: 4K" : "RESOLUTION: " + std::to_string(s.resolution) + "X";
             break;
         case Textures:
             text = hostTexturePack().empty() ? "UPSCALED TEXTURES: N/A" : s.upscaledTextures ? "UPSCALED TEXTURES: ON" : "UPSCALED TEXTURES: OFF";
@@ -217,7 +217,7 @@ namespace
             setHostAspect(s.aspect == "4:3" ? "16:9" : s.aspect == "16:9" ? "21:9" : s.aspect == "21:9" ? "auto" : "4:3");
             return;
         case Resolution:
-            s.resolution = s.resolution >= 4 ? 1 : s.resolution * 2;
+            s.resolution = s.resolution >= 6 ? 1 : s.resolution == 4 ? 6 : s.resolution * 2;
             break;
         case Textures:
             s.upscaledTextures = !s.upscaledTextures;

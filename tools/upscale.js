@@ -1,6 +1,6 @@
 // node upscale.js <disc.iso> <out.pack> <work folder> <realesrgan folder>: makes the 4x texture pack from the player's own disc.
 // The game recognises a texture by what it uploads to the PS2's graphics memory, so the pack is indexed by a hash of that.
-const fs = require('fs'), path = require('path'), { spawn } = require('child_process'), { Worker, isMainThread, workerData, parentPort } = require('worker_threads'), { textures, png } = require('./trb.js');
+const fs = require('fs'), path = require('path'), { spawn } = require('child_process'), { Worker, isMainThread, workerData, parentPort } = require('worker_threads'), { textures, png } = require('./trb.js'), letters = require('./letters.js');
 const zlib = require('zlib'), SCALE = 4, PAD = 16, os = require('os');
 
 // The same as ContentHash in texture_replacer.cpp
@@ -110,13 +110,18 @@ if (!isMainThread && workerData.job) {
     const disc = pictures(iso), seen = new Set();
     for (let k = i; k < disc.files.length; k += n) for (const t of (() => { try { return disc.files[k].textures(disc.read(disc.files[k].at, disc.files[k].size)); } catch { return []; } })()) {
       const a = hash(uploaded(t)), b = hash(uploadedPalette(t)), id = [...a, ...b].map(v => v.toString(16).padStart(8, '0')).join(''); if (seen.has(id)) continue; seen.add(id);
+      if (t.letters) { // needs no upscaler
+        const file = `${work}/out/${id}.png`; if (!fs.existsSync(file)) fs.writeFileSync(file, png(t.width * letters.SCALE, t.height * letters.SCALE, letters.outlines(t)));
+        parentPort.postMessage({ id, name: t.name, type: t.type, width: t.width, height: t.height, scale: letters.SCALE }); continue;
+      }
       const wrapX = repeats(t.rgba, t.width, t.height, true), wrapY = repeats(t.rgba, t.width, t.height, false), see = alpha(t), file = `${work}/in/${id}.png`; if (fs.existsSync(file)) { parentPort.postMessage({ id }); continue; }
       const solid = Buffer.from(see ? spread(t.rgba, t.width, t.height) : t.rgba); for (let q = 3; q < solid.length; q += 4) solid[q] = 255; const c = bordered(solid, t.width, t.height, wrapX, wrapY);
       if (see) { const g = Buffer.alloc(t.rgba.length); for (let q = 0; q < g.length; q += 4) { g[q] = g[q + 1] = g[q + 2] = t.rgba[q + 3]; g[q + 3] = 255; } const m = bordered(g, t.width, t.height, wrapX, wrapY); fs.writeFileSync(`${work}/in/${id}.a.png`, png(m.width, m.height, m.rgba)); }
       fs.writeFileSync(file, png(c.width, c.height, c.rgba)); parentPort.postMessage({ id, name: t.name, type: t.type, width: t.width, height: t.height, see, wrapX, wrapY });
     }
   } else for (let k = i; k < list.length; k += n) { // -> compressed, with smaller versions
-    const t = list[k], colour = restore(unpng(fs.readFileSync(`${work}/out/${t.id}.png`)), unpng(fs.readFileSync(`${work}/in/${t.id}.png`))), mask = t.see ? unpng(fs.readFileSync(`${work}/out/${t.id}.a.png`)) : null; let w = t.width * SCALE, h = t.height * SCALE, p = Buffer.alloc(w * h * 4);
+    const t = list[k]; if (t.scale) { let p = unpng(fs.readFileSync(`${work}/out/${t.id}.png`)).data, w = t.width * t.scale, h = t.height * t.scale; for (let q = 3; q < p.length; q += 4) p[q] = Math.round(p[q] * 128 / 255); const levels = []; for (;;) { levels.push(bc7(p, w, h)); if (w <= 4 || h <= 4) break; p = half(p, w, h); w >>= 1; h >>= 1; } parentPort.postMessage({ id: t.id, levels }); continue; }
+    const colour = restore(unpng(fs.readFileSync(`${work}/out/${t.id}.png`)), unpng(fs.readFileSync(`${work}/in/${t.id}.png`))), mask = t.see ? unpng(fs.readFileSync(`${work}/out/${t.id}.a.png`)) : null; let w = t.width * SCALE, h = t.height * SCALE, p = Buffer.alloc(w * h * 4);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const s = (y + PAD * SCALE) * colour.width + x + PAD * SCALE, d = (y * w + x) * 4; for (let c = 0; c < 3; c++) p[d + c] = colour.data[s * colour.channels + c]; let a = mask ? mask.data[s * mask.channels] : 255; a = a >= 250 ? 255 : a <= 5 ? 0 : a; p[d + 3] = Math.round(a * 128 / 255); } // 128 is opaque on the PS2
     const levels = []; for (;;) { levels.push(bc7(p, w, h)); if (w <= 4 || h <= 4) break; p = half(p, w, h); w >>= 1; h >>= 1; } parentPort.postMessage({ id: t.id, levels });
   }
@@ -130,6 +135,6 @@ if (!isMainThread && workerData.job) {
   if (missing.length) { const code = await new Promise(done => spawn(path.join(tool, 'realesrgan-ncnn-vulkan.exe'), ['-i', path.join(work, 'in'), '-o', path.join(work, 'out'), '-m', path.join(tool, 'models'), '-n', model, '-s', '4', '-t', '200', '-f', 'png'], { stdio: 'ignore', windowsHide: true }).on('exit', done)); if (code) throw new Error('the upscaler stopped with ' + code); }
   clearInterval(watch); const lost = list.filter(t => !fs.existsSync(`${work}/out/${t.id}.png`) || t.see && !fs.existsSync(`${work}/out/${t.id}.a.png`)); if (lost.length) throw new Error(`the upscaler left out ${lost.length} textures`); say('upscaled');
   const temp = out + '.part', fd = fs.openSync(temp, 'w'), entries = []; let at = 16 + list.length * 40; const byId = new Map(list.map(t => [t.id, t]));
-  await split('pack', { work, list }, m => { const t = byId.get(m.id), e = Buffer.alloc(40), size = m.levels.reduce((s, l) => s + l.length, 0); Buffer.from(t.id, 'hex').swap32().copy(e, 0); e.writeUInt16LE(t.width, 16); e.writeUInt16LE(t.height, 18); e.writeUInt16LE(SCALE, 20); e.writeUInt16LE(m.levels.length, 22); e.writeBigUInt64LE(BigInt(at), 24); e.writeUInt32LE(size, 32); e.writeUInt32LE(t.type, 36); entries.push(e); if (entries.length % 50 === 0) progress(0.58 + 0.42 * entries.length / list.length); for (const l of m.levels) { fs.writeSync(fd, l, 0, l.length, at); at += l.length; } });
+  await split('pack', { work, list }, m => { const t = byId.get(m.id), e = Buffer.alloc(40), size = m.levels.reduce((s, l) => s + l.length, 0); Buffer.from(t.id, 'hex').swap32().copy(e, 0); e.writeUInt16LE(t.width, 16); e.writeUInt16LE(t.height, 18); e.writeUInt16LE(t.scale || SCALE, 20); e.writeUInt16LE(m.levels.length, 22); e.writeBigUInt64LE(BigInt(at), 24); e.writeUInt32LE(size, 32); e.writeUInt32LE(t.type, 36); entries.push(e); if (entries.length % 50 === 0) progress(0.58 + 0.42 * entries.length / list.length); for (const l of m.levels) { fs.writeSync(fd, l, 0, l.length, at); at += l.length; } });
   const head = Buffer.alloc(16); head.write('OTTX'); head.writeUInt32LE(1, 4); head.writeUInt32LE(entries.length, 8); fs.writeSync(fd, Buffer.concat([head, ...entries]), 0, 16 + entries.length * 40, 0); fs.closeSync(fd); fs.renameSync(temp, out); say(`${entries.length} packed, ${(at / 1e6).toFixed(0)} MB`);
 })().catch(e => { console.error('error: ' + e.message); process.exit(1); });

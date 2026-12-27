@@ -1081,7 +1081,7 @@ index d0fc95d..16ad3ff 100644
                  return fmt::format("SET_GPR_U32(ctx, {}, ctx->vu0_clip_flags & 0x00FFFFFFu);", rt);
              case VU0_CR_R:
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 1d95b1f..b9996a8 100644
+index 1d95b1f..7d99f45 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
 @@ -260,15 +260,26 @@ elseif(WIN32)
@@ -1112,7 +1112,7 @@ index 1d95b1f..b9996a8 100644
          PREFIX "${FFMPEG_PREFIX_DIR}"
          CONFIGURE_COMMAND ""
          BUILD_COMMAND ""
-@@ -384,17 +395,24 @@ add_library(ps2_runtime STATIC
+@@ -384,17 +395,25 @@ add_library(ps2_runtime STATIC
      src/lib/gs/ps2_gs_memory.cpp
      src/lib/gs/gs_frontend.cpp
      src/lib/gs/gs_cpu_backend.cpp
@@ -1124,6 +1124,7 @@ index 1d95b1f..b9996a8 100644
 +    src/lib/host_settings.cpp
 +    src/lib/host_threads.cpp
 +    src/lib/host_boot_logo.cpp
++    src/lib/shared_picture.cpp
      src/lib/ps2_pad.cpp
      src/lib/ps2_rom_device.cpp
      src/lib/ps2_vfs.cpp
@@ -1137,7 +1138,7 @@ index 1d95b1f..b9996a8 100644
      src/lib/games_database.cpp
  )
  
-@@ -439,9 +457,22 @@ target_sources(ps2_runtime PRIVATE
+@@ -439,9 +458,22 @@ target_sources(ps2_runtime PRIVATE
      ${KERNEL_SRC_FILES}
  )
  
@@ -1163,7 +1164,7 @@ index 1d95b1f..b9996a8 100644
  
  set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
  set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-@@ -479,7 +510,9 @@ if(PS2X_ENABLE_RUNNER_PCH)
+@@ -479,7 +511,9 @@ if(PS2X_ENABLE_RUNNER_PCH)
  
      foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
          "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
@@ -1174,7 +1175,7 @@ index 1d95b1f..b9996a8 100644
          if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
              list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
          endif()
-@@ -493,6 +526,10 @@ if(PS2X_ENABLE_RUNNER_PCH)
+@@ -493,6 +527,10 @@ if(PS2X_ENABLE_RUNNER_PCH)
      target_precompile_headers(ps2EntryRunner PRIVATE ${PS2X_RUNNER_PCH_HEADERS})
  endif()
  
@@ -1185,7 +1186,7 @@ index 1d95b1f..b9996a8 100644
  if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
      target_compile_definitions(ps2EntryRunner PRIVATE
          PS2X_DEFAULT_BOOT_ELF="${PS2X_DEFAULT_BOOT_ELF_DEFINE}"
-@@ -509,6 +546,18 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -509,6 +547,18 @@ target_include_directories(ps2_runtime PUBLIC
  )
  
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
@@ -1627,11 +1628,13 @@ index 0000000..357f846
 +}
 diff --git a/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
 new file mode 100644
-index 0000000..9a4e98d
+index 0000000..f5e1bf1
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_stream_renderer.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,81 @@
 +#pragma once
++
++#include "runtime/shared_picture.h"
 +
 +#include <cstdint>
 +#include <memory>
@@ -1642,14 +1645,18 @@ index 0000000..9a4e98d
 +
 +struct GSGpuRendererOptions
 +{
-+    // Samples per pixel: 1, 2, 4, 8 or 16.
++    // Samples per pixel: 1, 2, 4, 8, 16 or 32.
 +    uint32_t samples = 1;
 +    // Show the samples as 2 or 4 times the resolution in both directions; needs at least 4 or 16.
++    // 6: 3840x2160 from 32 samples.
 +    uint32_t scale = 1;
 +    // File with larger textures, and whether to use it.
 +    std::string texturePack;
 +    bool upscaledTextures = false;
 +    bool enhanced = false;
++    // Whether the window can draw pictures that stay on the graphics card, and which card it runs on.
++    bool sharePictures = false;
++    std::array<uint8_t, 8> windowCard{};
 +};
 +
 +// A renderer that takes the GS's own input, whole GIF packets and register writes, instead of decoded primitives.
@@ -1679,11 +1686,19 @@ index 0000000..9a4e98d
 +                              std::shared_ptr<const std::vector<uint8_t>> pixels) = 0;
 +
 +    // Waits for a picture newer than the last one returned here and copies it, tightly packed, with RGB in the low
-+    // three bytes of each pixel (the fourth is undefined). False if none came in time.
-+    virtual bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, uint32_t timeoutMs) = 0;
++    // three bytes of each pixel (the fourth is undefined). False if none came in time. If the picture stayed on the graphics
++    // card, shared has a slot instead, and the pixels are left as they are.
++    virtual bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, SharedPicture &shared, uint32_t timeoutMs) = 0;
++    // Whether pictures may stay on the graphics card from now on, if that works at all.
++    virtual void SharePictures(bool share) = 0;
++    // The window is done with a shared picture.
++    virtual void ReturnShared(int slot) = 0;
 +
 +    // How many vblanks so far found the game showing another of its buffers: the frames it has drawn.
 +    virtual uint64_t GameFrames() const = 0;
++
++    // One line for the log about what the renderer is doing, for when a game seems to have stopped. Never waits.
++    virtual std::string Status() = 0;
 +};
 +
 +// Marks 4 RGBA pixels as the start of the movie picture's column x.
@@ -1773,10 +1788,10 @@ index 0000000..a3f9515
 +inline GuestMemoryLayout g_guestMemoryLayout;
 diff --git a/ps2xRuntime/include/runtime/host_boot_logo.h b/ps2xRuntime/include/runtime/host_boot_logo.h
 new file mode 100644
-index 0000000..2cb4b4f
+index 0000000..edd0986
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_boot_logo.h
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +#ifndef PS2_HOST_BOOT_LOGO_H
 +#define PS2_HOST_BOOT_LOGO_H
 +
@@ -1788,6 +1803,8 @@ index 0000000..2cb4b4f
 +// Draws over the game's picture; does nothing once the logo has faded out. Between BeginDrawing() and EndDrawing().
 +void drawBootLogo();
 +// What the game is doing, as a small line under its name. From any thread; the text has to stay, like a literal does.
++// Whether it still has to see the game's pictures.
++bool bootLogoWaitsForPicture();
 +void setBootStatus(const char *text);
 +
 +#endif
@@ -1806,7 +1823,7 @@ index 0000000..7c0fafc
 +                   const std::function<void(const uint8_t *, uint32_t)> &show);
 diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
 new file mode 100644
-index 0000000..08c5386
+index 0000000..bd49f9b
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_settings.h
 @@ -0,0 +1,68 @@
@@ -1819,7 +1836,7 @@ index 0000000..08c5386
 +// The player's settings, kept in settings.ini next to the program (or the file named by PS2X_SETTINGS).
 +struct HostSettings
 +{
-+    int resolution = 2;         // 1 = the PS2's own, 2 = twice that in both directions, 4 = four times
++    int resolution = 2;         // 1 = the PS2's own, 2 = twice that in both directions, 4 = four times, 6 = 3840x2160
 +    bool upscaledTextures = true; // the texture pack, if there is one
 +    bool enhanced = false;      // the Enhanced preset, on top of the upscaled textures, for the games that have one
 +    bool antiAliasing = false;  // four times the samples per pixel
@@ -2292,6 +2309,39 @@ index 67c8184..6a5aeeb 100644
      void finishXgkick();
      uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
      void markPairWrites(const DecodedInstructionPair &decoded);
+diff --git a/ps2xRuntime/include/runtime/shared_picture.h b/ps2xRuntime/include/runtime/shared_picture.h
+new file mode 100644
+index 0000000..1c6a801
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/shared_picture.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++// A finished picture of the renderer that stays on the graphics card, for the window to draw from.
++struct SharedPicture
++{
++    int slot = -1; // -1: none
++    uint32_t version = 0u; // of this slot's memory: another one means that it was made anew
++    uint32_t width = 0u, height = 0u;
++    void *memory = nullptr; // handle, for the slot's first picture in this version; whoever takes it closes it
++    uint64_t memorySize = 0u;
++    void *drawn = nullptr; // handle of the semaphore that is signalled when the picture is there; the same applies
++};
++
++// For the window's thread, whose OpenGL context has to be the current one.
++// False if OpenGL cannot use such pictures. card: which graphics card it runs on.
++bool sharedPicturesWork(std::array<uint8_t, 8> &card);
++// Returns the OpenGL texture that shows the picture, or 0.
++unsigned int openSharedPicture(const SharedPicture &picture);
++// Call after the last drawing that uses the slot's texture, and before the window shows it.
++void leaveSharedPicture(int slot);
++// Whether the card is done with everything drawn from the slot before leaveSharedPicture.
++bool sharedPictureIsFree(int slot);
++// For a picture that will not be shown.
++void dropSharedPicture(const SharedPicture &picture);
 diff --git a/ps2xRuntime/include/runtime/vu1_native.h b/ps2xRuntime/include/runtime/vu1_native.h
 new file mode 100644
 index 0000000..41f3d85
@@ -4303,10 +4353,10 @@ index 9281d5f..1ee26bd 100644
  
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
 new file mode 100644
-index 0000000..8adbe1b
+index 0000000..94c6e43
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,937 @@
 +#include "runtime/gs/gs_stream_renderer.h"
 +
 +#if PS2X_HAS_PARALLEL_GS
@@ -4353,11 +4403,24 @@ index 0000000..8adbe1b
 +
 +    SuperSampling superSampling(uint32_t samples)
 +    {
-+        return samples >= 16u  ? SuperSampling::X16
++        return samples >= 32u  ? SuperSampling::X32
++               : samples >= 16u ? SuperSampling::X16
 +               : samples >= 8u ? SuperSampling::X8
 +               : samples >= 4u ? SuperSampling::X4
 +               : samples >= 2u ? SuperSampling::X2
 +                               : SuperSampling::X1;
++    }
++
++    // The picture gets a point of its own for each pixel. With 32 samples every other place of 8x8 has one: about as many as a
++    // 4K screen has pixels. Without enough samples it is the next lower resolution.
++    uint32_t usableScale(uint32_t scale, uint32_t samples)
++    {
++        if (scale == 6u && samples >= 32u)
++            return 6u;
++        scale = std::min(scale, 4u);
++        while (scale * scale > samples)
++            scale /= 2u;
++        return scale;
 +    }
 +
 +    struct Header
@@ -4461,7 +4524,9 @@ index 0000000..8adbe1b
 +            std::vector<uint8_t> initial(kVramSize);
 +            if (vram)
 +                std::memcpy(initial.data(), vram, std::min(vramSize, kVramSize));
-+            m_scale = options.scale * options.scale <= options.samples ? options.scale : 1u;
++            m_scale = usableScale(options.scale, options.samples);
++            m_canShare = options.sharePictures;
++            m_windowCard = options.windowCard;
 +            m_texturePack = options.texturePack;
 +            m_upscaledTextures = options.upscaledTextures;
 +            m_enhanced = options.enhanced;
@@ -4502,7 +4567,15 @@ index 0000000..8adbe1b
 +            Call([&]() { std::memcpy(out.data(), m_gs->map_vram_read(0, kVramSize), kVramSize); });
 +        }
 +
-+        bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, uint32_t timeoutMs) override
++        void SharePictures(bool share) override { m_shareNow.store(share, std::memory_order_relaxed); }
++
++        void ReturnShared(int slot) override
++        {
++            std::lock_guard<std::mutex> lock(m_frameMutex);
++            m_shared[static_cast<size_t>(slot)].used = false;
++        }
++
++        bool Present(std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height, SharedPicture &shared, uint32_t timeoutMs) override
 +        {
 +            std::unique_lock<std::mutex> lock(m_frameMutex);
 +            if (!m_pictureReady.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this]() { return !m_pictures.empty(); }))
@@ -4510,13 +4583,29 @@ index 0000000..8adbe1b
 +            Picture &picture = m_pictures.front();
 +            width = picture.width;
 +            height = picture.height;
-+            std::swap(pixels, picture.pixels);
-+            m_spare.push_back(std::move(picture.pixels));
++            shared = picture.shared;
++            if (shared.slot < 0)
++            {
++                std::swap(pixels, picture.pixels);
++                m_spare.push_back(std::move(picture.pixels));
++            }
 +            m_pictures.pop_front();
 +            return true;
 +        }
 +
 +        uint64_t GameFrames() const override { return m_gameFrames.load(std::memory_order_relaxed); }
++
++        std::string Status() override
++        {
++            char text[256];
++            std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
++            std::unique_lock<std::mutex> frames(m_frameMutex, std::try_to_lock);
++            std::snprintf(text, sizeof(text), "queued %lld bytes, renderer %s, step %d, pictures: drawn %u, fetched %u, waiting for the card %d, to be shown %d",
++                          lock ? static_cast<long long>(m_queue.size()) : -1ll, !lock ? "locked" : m_waiting ? "idle" : "busy",
++                          m_step.load(std::memory_order_relaxed), m_drawnPictures.load(std::memory_order_relaxed), m_fetchedPictures.load(std::memory_order_relaxed),
++                          frames ? static_cast<int>(m_frames.size()) : -1, frames ? static_cast<int>(m_pictures.size()) : -1);
++            return text;
++        }
 +
 +    private:
 +        enum class State
@@ -4532,10 +4621,13 @@ index 0000000..8adbe1b
 +            uint32_t width = 0u;
 +            uint32_t height = 0u;
 +            uint64_t film = 0u;
++            Vulkan::Semaphore drawn;
++            SharedPicture shared;
 +        };
 +        struct Picture
 +        {
 +            std::vector<uint8_t> pixels;
++            SharedPicture shared;
 +            uint32_t width = 0u;
 +            uint32_t height = 0u;
 +        };
@@ -4556,7 +4648,7 @@ index 0000000..8adbe1b
 +                m_frames.pop_front();
 +                m_frameTaken.notify_one();
 +                Picture picture;
-+                if (!m_spare.empty())
++                if (frame.shared.slot < 0 && !m_spare.empty())
 +                {
 +                    picture.pixels = std::move(m_spare.back());
 +                    m_spare.pop_back();
@@ -4566,21 +4658,39 @@ index 0000000..8adbe1b
 +                frame.fence->wait();
 +                picture.width = frame.width;
 +                picture.height = frame.height;
-+                picture.pixels.resize(static_cast<size_t>(frame.width) * frame.height * 4u);
-+                const void *mapped = m_device->map_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
-+                std::memcpy(picture.pixels.data(), mapped, picture.pixels.size());
-+                film.add(frame.film, picture.pixels.data(), picture.width, picture.height);
-+                m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++                picture.shared = frame.shared;
++                if (frame.shared.slot < 0)
++                {
++                    picture.pixels.resize(static_cast<size_t>(frame.width) * frame.height * 4u);
++                    const void *mapped = m_device->map_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++                    std::memcpy(picture.pixels.data(), mapped, picture.pixels.size());
++                    film.add(frame.film, picture.pixels.data(), picture.width, picture.height);
++                    m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
++                }
 +                lock.lock();
++                m_fetchedPictures.fetch_add(1u, std::memory_order_relaxed);
 +                m_fetched.push_back(std::move(frame));
 +                if (m_pictures.size() >= kMaxWaitingPictures)
 +                {
-+                    m_spare.push_back(std::move(m_pictures.front().pixels));
++                    if (m_pictures.front().shared.slot < 0)
++                        m_spare.push_back(std::move(m_pictures.front().pixels));
++                    else
++                        LeaveOut(m_pictures.front().shared);
 +                    m_pictures.pop_front();
 +                }
 +                m_pictures.push_back(std::move(picture));
 +                m_pictureReady.notify_one();
 +            }
++        }
++
++        // With m_frameMutex locked. The handle of the slot's memory is kept for its next picture.
++        void LeaveOut(const SharedPicture &shared)
++        {
++            dropSharedPicture(shared);
++            SharedSlot &slot = m_shared[static_cast<size_t>(shared.slot)];
++            slot.used = false;
++            if (shared.memory)
++                slot.memory = shared.memory;
 +        }
 +
 +        static void Append(std::vector<uint8_t> &queue, Kind kind, uint64_t value, const void *data, uint32_t size)
@@ -4645,6 +4755,62 @@ index 0000000..8adbe1b
 +            m_progress.wait(lock, [&]() { return m_job != &job; });
 +        }
 +
++        // Copies the picture to one that the window can draw from. False if none is free.
++        bool ShareFrame(const ScanoutResult &result, Frame &frame)
++        {
++            const bool fit = m_scale == 6u;
++            const uint32_t width = fit ? std::min(result.image->get_width(), 3840u) : result.image->get_width();
++            const uint32_t height = fit ? std::min(result.image->get_height(), 2160u) : result.image->get_height();
++            size_t index = 0u;
++            {
++                std::lock_guard<std::mutex> lock(m_frameMutex);
++                while (index < m_shared.size() && m_shared[index].used)
++                    ++index;
++                if (index == m_shared.size())
++                    return false;
++                m_shared[index].used = true;
++            }
++            SharedSlot &slot = m_shared[index];
++            if (!slot.image || slot.image->get_width() != width || slot.image->get_height() != height)
++            {
++                auto info = Vulkan::ImageCreateInfo::render_target(width, height, VK_FORMAT_R8G8B8A8_UNORM);
++                info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++                info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++                info.misc = Vulkan::IMAGE_MISC_EXTERNAL_MEMORY_BIT;
++                slot.image = m_device->create_image(info);
++                if (!slot.image)
++                {
++                    m_canShare = false;
++                    return false;
++                }
++                ++slot.version;
++                slot.memory = reinterpret_cast<void *>(slot.image->export_handle().handle);
++            }
++            auto cmd = m_device->request_command_buffer();
++            cmd->image_barrier(*slot.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, 0,
++                               VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++            cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++            cmd->blit_image(*slot.image, *result.image, {}, {static_cast<int>(width), static_cast<int>(height), 1}, {},
++                            {static_cast<int>(result.image->get_width()), static_cast<int>(result.image->get_height()), 1}, 0, 0, 0, 0, 1, VK_FILTER_LINEAR);
++            cmd->release_image_barrier(*slot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                                        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_EXTERNAL);
++            frame.drawn = m_device->request_semaphore_external(VK_SEMAPHORE_TYPE_BINARY, Vulkan::ExternalHandle::get_opaque_semaphore_handle_type());
++            m_device->submit(cmd, &frame.fence);
++            m_device->submit_empty(Vulkan::CommandBuffer::Type::Generic, nullptr, frame.drawn.get());
++            m_device->flush_frame();
++            frame.width = width;
++            frame.height = height;
++            frame.shared.slot = static_cast<int>(index);
++            frame.shared.version = slot.version;
++            frame.shared.width = width;
++            frame.shared.height = height;
++            frame.shared.memorySize = slot.image->get_allocation().get_size();
++            frame.shared.memory = slot.memory;
++            slot.memory = nullptr;
++            frame.shared.drawn = reinterpret_cast<void *>(frame.drawn->export_to_handle().handle);
++            return true;
++        }
++
 +        bool Init(const std::vector<uint8_t> &vram, uint32_t samples)
 +        {
 +            if (!Vulkan::Context::init_loader(nullptr))
@@ -4655,6 +4821,9 @@ index 0000000..8adbe1b
 +            m_device = std::make_unique<Vulkan::Device>();
 +            m_device->set_context(m_context);
 +            m_device->init_frame_contexts(8);
++            const auto &features = m_device->get_device_features();
++            m_canShare = m_canShare && features.supports_external && features.vk11_props.deviceLUIDValid &&
++                         std::memcmp(features.vk11_props.deviceLUID, m_windowCard.data(), m_windowCard.size()) == 0;
 +            m_gs = std::make_unique<GSInterface>();
 +            GSOptions gsOptions{};
 +            gsOptions.super_sampling = superSampling(samples);
@@ -4662,6 +4831,8 @@ index 0000000..8adbe1b
 +            gsOptions.dynamic_super_sampling = true;
 +            if (!m_gs->init(m_device.get(), gsOptions))
 +                return false;
++            samples = std::min(samples, m_gs->get_max_samples());
++            m_scale = usableScale(m_scale, samples);
 +            std::memcpy(m_gs->map_vram_write(0, kVramSize), vram.data(), kVramSize);
 +            m_gs->end_vram_write(0, kVramSize);
 +            m_gs->reset_context_state();
@@ -4671,8 +4842,15 @@ index 0000000..8adbe1b
 +                if (std::sscanf(shift, "%d,%d", &x, &y) == 2)
 +                    m_gs->set_picture_shift({x, y});
 +            }
++            if (std::getenv("PS2X_GPU_TIMES"))
++            {
++                DebugMode mode;
++                mode.timestamps = m_gpuTimes = true;
++                m_gs->set_debug_mode(mode);
++            }
 +            UseTexturePack();
-+            std::fprintf(stderr, "[gs] drawing on the GPU: %s, %u sample(s) per pixel\n", m_context.get_gpu_props().deviceName, samples);
++            std::fprintf(stderr, "[gs] drawing on the GPU: %s, %u sample(s) per pixel; pictures %s\n", m_context.get_gpu_props().deviceName, samples,
++                         m_canShare ? "stay on the card" : "go through main memory");
 +            return true;
 +        }
 +
@@ -4706,6 +4884,9 @@ index 0000000..8adbe1b
 +            }
 +            if (m_device)
 +                m_device->wait_idle();
++            m_fitted.reset();
++            for (SharedSlot &slot : m_shared)
++                slot.image.reset();
 +            m_gs.reset();
 +            m_device.reset();
 +        }
@@ -4763,6 +4944,7 @@ index 0000000..8adbe1b
 +                std::fwrite(&header, sizeof(header), 1, m_recording);
 +                std::fwrite(data, 1, payload, m_recording);
 +            }
++            m_step.store(static_cast<int>(header.kind), std::memory_order_relaxed);
 +            switch (header.kind)
 +            {
 +            case Kind::Packet:
@@ -4790,9 +4972,7 @@ index 0000000..8adbe1b
 +            case Kind::Options:
 +                m_gs->flush();
 +                m_gs->set_super_sampling_rate(superSampling(header.size), true, true);
-+                m_scale = static_cast<uint32_t>(header.value & 255u);
-+                if (m_scale * m_scale > header.size)
-+                    m_scale = 1u;
++                m_scale = usableScale(static_cast<uint32_t>(header.value & 255u), std::min(header.size, m_gs->get_max_samples()));
 +                m_upscaledTextures = (header.value & 256u) != 0u;
 +                m_enhanced = (header.value & 512u) != 0u;
 +                UseTexturePack();
@@ -4893,27 +5073,109 @@ index 0000000..8adbe1b
 +            }
 +            if (result.image)
 +            {
-+                Frame frame = FetchedFrame(static_cast<VkDeviceSize>(result.image->get_width()) * result.image->get_height() * 4u);
-+                frame.film = v.film;
-+                frame.width = result.image->get_width();
-+                frame.height = result.image->get_height();
-+                auto cmd = m_device->request_command_buffer();
-+                cmd->copy_image_to_buffer(*frame.buffer, *result.image, 0, {}, {frame.width, frame.height, 1}, 0, 0,
-+                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
-+                cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-+                m_device->submit(cmd, &frame.fence);
-+                m_device->flush_frame();
++                m_drawnPictures.fetch_add(1u, std::memory_order_relaxed);
++                Frame frame;
++                if (m_canShare && m_shareNow.load(std::memory_order_relaxed) && !Film::wanted())
 +                {
-+                    std::unique_lock<std::mutex> lock(m_frameMutex);
-+                    if (Film::wanted())
-+                        m_frameTaken.wait(lock, [this]() { return m_frames.size() < kMaxWaitingPictures; });
-+                    if (m_frames.size() >= kMaxWaitingPictures)
-+                        m_frames.pop_front();
-+                    m_frames.push_back(std::move(frame));
++                    FetchedFrame(0u);
++                    if (ShareFrame(result, frame))
++                        HandOver(std::move(frame));
 +                }
-+                m_frameReady.notify_one();
++                else
++                    ReadFrame(result, v.film);
 +            }
 +            m_device->next_frame_context();
++            if (m_gpuTimes)
++                PrintGpuTimes();
++        }
++
++        void ReadFrame(const ScanoutResult &result, uint64_t film)
++        {
++            const Vulkan::Image *image = FitTo4K(result);
++            Frame frame = FetchedFrame(static_cast<VkDeviceSize>(image->get_width()) * image->get_height() * 4u);
++            frame.film = film;
++            frame.width = image->get_width();
++            frame.height = image->get_height();
++            auto cmd = m_device->request_command_buffer();
++            cmd->copy_image_to_buffer(*frame.buffer, *image, 0, {}, {frame.width, frame.height, 1}, 0, 0,
++                                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
++            cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
++            m_device->submit(cmd, &frame.fence);
++            m_device->flush_frame();
++            HandOver(std::move(frame));
++        }
++
++        void HandOver(Frame frame)
++        {
++            {
++                std::unique_lock<std::mutex> lock(m_frameMutex);
++                if (Film::wanted())
++                    m_frameTaken.wait(lock, [this]() { return m_frames.size() < kMaxWaitingPictures; });
++                if (m_frames.size() >= kMaxWaitingPictures)
++                {
++                    if (m_frames.front().shared.slot >= 0)
++                        LeaveOut(m_frames.front().shared);
++                    m_frames.pop_front();
++                }
++                m_frames.push_back(std::move(frame));
++            }
++            m_frameReady.notify_one();
++        }
++
++        // PS2X_GPU_TIMES=1: every 2 seconds, how many milliseconds of a picture the graphics card spends on what
++        void PrintGpuTimes()
++        {
++            const auto now = std::chrono::steady_clock::now();
++            ++m_timedPictures;
++            const double seconds = std::chrono::duration<double>(now - m_timesPrinted).count();
++            static const uint32_t s_every = static_cast<uint32_t>(std::atoi(std::getenv("PS2X_GPU_TIMES")));
++            m_allTimedPictures++;
++            if (s_every > 1u ? m_timedPictures < s_every : seconds < 2.0)
++                return;
++            static const char *const names[] = {"upload", "copy", "palettes", "textures", "setup", "binning", "shading", "readback", "vsync", "effects"};
++            static_assert(std::size(names) == static_cast<size_t>(TimestampType::Count));
++            std::string line;
++            double all = 0.0;
++            for (size_t i = 0; i < std::size(names); ++i)
++            {
++                const double total = m_gs->get_accumulated_timestamps(static_cast<TimestampType>(i));
++                const double ms = (total - m_gpuTotals[i]) * 1000.0 / m_timedPictures;
++                m_gpuTotals[i] = total;
++                all += ms;
++                char part[48];
++                std::snprintf(part, sizeof(part), " %s %.2f", names[i], ms);
++                line += part;
++            }
++            const FlushStats stats = m_gs->consume_flush_stats();
++            std::fprintf(stderr, "[gpu] to %u: %.1f/s, ms per vblank: %.2f =%s; triangles %u, passes %u\n", m_allTimedPictures, m_timedPictures / seconds, all, line.c_str(),
++                         stats.num_primitives / m_timedPictures, stats.num_render_passes / m_timedPictures);
++            m_timedPictures = 0u;
++            m_timesPrinted = now;
++        }
++
++        // With 32 samples the picture comes with 8 times the PS2's width and height. A 4K screen shows 3840x2160 of that.
++        const Vulkan::Image *FitTo4K(const ScanoutResult &result)
++        {
++            const uint32_t width = std::min(result.image->get_width(), 3840u), height = std::min(result.image->get_height(), 2160u);
++            if (m_scale != 6u || Film::wanted() || (width == result.image->get_width() && height == result.image->get_height()))
++                return result.image.get();
++            if (!m_fitted || m_fitted->get_width() != width || m_fitted->get_height() != height)
++            {
++                auto info = Vulkan::ImageCreateInfo::render_target(width, height, result.image->get_format());
++                info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++                info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++                m_fitted = m_device->create_image(info);
++            }
++            auto cmd = m_device->request_command_buffer();
++            cmd->image_barrier(*m_fitted, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
++                               VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++            cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++            cmd->blit_image(*m_fitted, *result.image, {}, {static_cast<int>(width), static_cast<int>(height), 1}, {},
++                            {static_cast<int>(result.image->get_width()), static_cast<int>(result.image->get_height()), 1}, 0, 0, 0, 0, 1, VK_FILTER_LINEAR);
++            cmd->image_barrier(*m_fitted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
++                               VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++            m_device->submit(cmd);
++            return m_fitted.get();
 +        }
 +
 +        // A frame whose picture has been fetched, for the next one, or a new one. Only the renderer's thread may let go of
@@ -4930,7 +5192,8 @@ index 0000000..8adbe1b
 +            for (Frame &old : fetched)
 +            {
 +                old.fence.reset();
-+                if (old.buffer->get_create_info().size == size && m_spareBuffers.size() < kMaxWaitingPictures + 1u)
++                old.drawn.reset();
++                if (old.buffer && old.buffer->get_create_info().size == size && m_spareBuffers.size() < kMaxWaitingPictures + 1u)
 +                    m_spareBuffers.push_back(std::move(old.buffer));
 +            }
 +            while (!m_spareBuffers.empty() && !frame.buffer)
@@ -4939,7 +5202,7 @@ index 0000000..8adbe1b
 +                    frame.buffer = std::move(m_spareBuffers.back());
 +                m_spareBuffers.pop_back();
 +            }
-+            if (!frame.buffer)
++            if (!frame.buffer && size != 0u)
 +            {
 +                Vulkan::BufferCreateInfo info{};
 +                info.domain = Vulkan::BufferDomain::CachedHost;
@@ -4957,11 +5220,18 @@ index 0000000..8adbe1b
 +        uint32_t m_vblanksSinceSwitch = 0u;
 +        bool m_drawnSinceVblank = false;
 +        std::atomic<uint64_t> m_gameFrames{0u};
++        std::atomic<int> m_step{-1}; // Kind
++        std::atomic<uint32_t> m_drawnPictures{0u}, m_fetchedPictures{0u};
 +        uint32_t m_scale = 1u;
 +        std::string m_texturePack;
 +        bool m_upscaledTextures = false;
 +        bool m_enhanced = false;
 +        VSyncRegisters m_traced{};
++        bool m_gpuTimes = false;
++        uint32_t m_timedPictures = 0u;
++        uint32_t m_allTimedPictures = 0u;
++        double m_gpuTotals[static_cast<size_t>(TimestampType::Count)] = {};
++        std::chrono::steady_clock::time_point m_timesPrinted{};
 +        std::FILE *m_recording = nullptr;
 +
 +        std::thread m_thread;
@@ -4978,6 +5248,20 @@ index 0000000..8adbe1b
 +        Vulkan::Context m_context;
 +        std::unique_ptr<Vulkan::Device> m_device;
 +        std::unique_ptr<GSInterface> m_gs;
++        Vulkan::ImageHandle m_fitted; // see FitTo4K
++
++        // Pictures that the window draws from: one on the screen, one before it that the card may not be done with, and those waiting.
++        struct SharedSlot
++        {
++            Vulkan::ImageHandle image;
++            void *memory = nullptr; // not opened by the window yet
++            uint32_t version = 0u;
++            bool used = false; // guarded by m_frameMutex
++        };
++        std::array<SharedSlot, 7> m_shared;
++        bool m_canShare = false;
++        std::array<uint8_t, 8> m_windowCard{};
++        std::atomic<bool> m_shareNow{false};
 +
 +        std::mutex m_frameMutex;
 +        std::condition_variable m_frameReady;
@@ -5026,10 +5310,10 @@ index c0507c7..d59b460 100644
  
 diff --git a/ps2xRuntime/src/lib/host_boot_logo.cpp b/ps2xRuntime/src/lib/host_boot_logo.cpp
 new file mode 100644
-index 0000000..9dc6e4f
+index 0000000..f154e1c
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_boot_logo.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,142 @@
 +#include "runtime/host_boot_logo.h"
 +#include "runtime/host_window_title.h"
 +
@@ -5076,6 +5360,11 @@ index 0000000..9dc6e4f
 +    g_pictures = different > 8u ? g_pictures + 1 : 0;
 +    if (g_pictures >= 4)
 +        g_pictureTime = GetTime();
++}
++
++bool bootLogoWaitsForPicture()
++{
++    return g_pictureTime < 0.0;
 +}
 +
 +void setBootStatus(const char *text)
@@ -5383,7 +5672,7 @@ index 0000000..41a2393
 +}
 diff --git a/ps2xRuntime/src/lib/host_settings.cpp b/ps2xRuntime/src/lib/host_settings.cpp
 new file mode 100644
-index 0000000..83e16b1
+index 0000000..27ffc51
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_settings.cpp
 @@ -0,0 +1,211 @@
@@ -5457,7 +5746,7 @@ index 0000000..83e16b1
 +        const std::string value = trimmed(line.substr(equals + 1u));
 +        const int number = std::atoi(value.c_str());
 +        if (name == "resolution")
-+            settings.resolution = number >= 4 ? 4 : std::clamp(number, 1, 2);
++            settings.resolution = number >= 6 ? 6 : number >= 4 ? 4 : std::clamp(number, 1, 2);
 +        else if (name == "upscaled_textures")
 +            settings.upscaledTextures = number != 0;
 +        else if (name == "enhanced")
@@ -5483,7 +5772,7 @@ index 0000000..83e16b1
 +void saveHostSettings(const std::filesystem::path &path, const HostSettings &settings)
 +{
 +    std::ofstream file(path);
-+    file << "# 1 = the PS2's own resolution, 2 = twice that in both directions, 4 = four times\n"
++    file << "# 1 = the PS2's own resolution, 2 = twice that in both directions, 4 = four times, 6 = 3840x2160 (4K)\n"
 +         << "resolution=" << settings.resolution << "\n"
 +         << "upscaled_textures=" << (settings.upscaledTextures ? 1 : 0) << "\n"
 +         << "# new graphics instead of the original look; needs the upscaled textures\n"
@@ -6936,7 +7225,7 @@ index 0000000..8e739d6
 +
 +#endif
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..a474bdd 100644
+index e60e0ba..7bd3c25 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -7,7 +7,14 @@
@@ -7024,12 +7313,53 @@ index e60e0ba..a474bdd 100644
              return defaults;
          }();
  
-@@ -375,6 +397,111 @@ namespace
+@@ -375,6 +397,170 @@ namespace
          }
          return out;
      }
 +
 +    // Debugging aid for scripted runs: every guest thread with the likely call chain found on its stack.
++    // The window's own loop calls this each time round; a thread of its own writes to the log when that stops for 6 seconds.
++    void windowIsAlive()
++    {
++        static std::atomic<uint32_t> *const rounds = new std::atomic<uint32_t>(0u); // never freed: the thread outlives the window
++        if (rounds->fetch_add(1u, std::memory_order_relaxed) != 0u)
++            return;
++        std::thread([seen = rounds]()
++                    {
++            uint32_t last = 0u, still = 0u;
++            for (;;)
++            {
++                std::this_thread::sleep_for(std::chrono::seconds(1));
++                const uint32_t now = seen->load(std::memory_order_relaxed);
++                still = now == last ? still + 1u : 0u;
++                last = now;
++                if (still == 6u)
++                    std::fprintf(stderr, "[freeze] the window has stood still for 6 s\n");
++            } }).detach();
++    }
++
++    // True once when the game has not shown anything new for 6 seconds, and again after the next time that it goes on.
++    bool looksFrozen(uint64_t gameFrames)
++    {
++        static uint64_t last = 0u;
++        static double since = 0.0;
++        static bool reported = false;
++        const double now = GetTime();
++        if (gameFrames != last)
++        {
++            if (reported)
++                std::cerr << "[freeze] the game goes on after " << static_cast<int>(now - since) << " s" << std::endl;
++            last = gameFrames;
++            since = now;
++            reported = false;
++            return false;
++        }
++        if (reported || gameFrames < 100u || now - since < 6.0)
++            return false;
++        return reported = true;
++    }
++
 +    void dumpGuestThreads(const EeKernelSnapshot &snapshot, const uint8_t *rdram)
 +    {
 +        const auto word = [&](uint32_t address)
@@ -7133,10 +7463,28 @@ index e60e0ba..a474bdd 100644
 +        lastTick = fieldTick;
 +        frames = 0u;
 +    }
++}
++
++// The renderer's picture on the graphics card that the window shows, if it is one
++static int g_sharedSlot = -1;
++static Texture2D g_sharedTexture{};
++
++// Frees the pictures that the window showed before, once the card is done with them.
++static void returnSharedPictures(GSStreamRenderer *stream, int left)
++{
++    static std::vector<int> s_left;
++    if (left >= 0)
++        s_left.push_back(left);
++    std::erase_if(s_left, [&](int slot)
++                  {
++        if (!sharedPictureIsFree(slot))
++            return false;
++        stream->ReturnShared(slot);
++        return true; });
  }
  
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
-@@ -439,6 +566,34 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -439,6 +625,59 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
              }
          }
      }
@@ -7146,10 +7494,35 @@ index e60e0ba..a474bdd 100644
 +        // One picture per vblank, shown as soon as it is finished; at 30 FPS every second one.
 +        uint32_t width = 0u;
 +        uint32_t height = 0u;
-+        bool isNew = stream->Present(s_scratch, width, height, 25u);
++        static bool s_shareWorks = true;
++        stream->SharePictures(s_shareWorks && !bootLogoWaitsForPicture());
++        returnSharedPictures(stream, -1);
++        const auto present = [&]()
++        {
++            SharedPicture shared;
++            if (!stream->Present(s_scratch, width, height, shared, 25u))
++                return false;
++            const int before = g_sharedSlot;
++            if (shared.slot >= 0)
++            {
++                g_sharedTexture = {openSharedPicture(shared), static_cast<int>(width), static_cast<int>(height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++                s_shareWorks = s_shareWorks && g_sharedTexture.id != 0u;
++                SetTextureFilter(g_sharedTexture, TEXTURE_FILTER_BILINEAR);
++                SetTextureWrap(g_sharedTexture, TEXTURE_WRAP_CLAMP);
++            }
++            g_sharedSlot = shared.slot;
++            returnSharedPictures(stream, before);
++            return true;
++        };
++        bool isNew = present();
 +        if (hostSettings().fpsLimit <= 30)
-+            isNew = stream->Present(s_scratch, width, height, 25u) || isNew;
-+        if (isNew)
++            isNew = present() || isNew;
++        if (isNew && g_sharedSlot >= 0)
++        {
++            s_lastWidth = width;
++            s_lastHeight = height;
++        }
++        else if (isNew)
 +        {
 +            if (tex.width != static_cast<int>(width) || tex.height != static_cast<int>(height))
 +            {
@@ -7171,7 +7544,7 @@ index e60e0ba..a474bdd 100644
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
-@@ -551,6 +706,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -551,6 +790,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      }
  
      UpdateTexture(tex, s_uploadBuffer.data());
@@ -7179,7 +7552,7 @@ index e60e0ba..a474bdd 100644
      outWidth = width;
      outHeight = height;
      s_hasUploadedFrame = true;
-@@ -569,7 +725,6 @@ PS2Runtime::PS2Runtime()
+@@ -569,7 +809,6 @@ PS2Runtime::PS2Runtime()
  
      // R0 is always zero in MIPS
      m_cpuContext.r[0] = _mm_set1_epi32(0);
@@ -7187,7 +7560,7 @@ index e60e0ba..a474bdd 100644
      m_cpuContext.vu0_q = 1.0f;
      m_cpuContext.vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
  
-@@ -608,6 +763,7 @@ PS2Runtime::~PS2Runtime()
+@@ -608,6 +847,7 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -7195,7 +7568,7 @@ index e60e0ba..a474bdd 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -704,6 +860,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
+@@ -704,6 +944,45 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
      return m_iopSubsystem->debugSnapshot();
  }
  
@@ -7241,7 +7614,7 @@ index e60e0ba..a474bdd 100644
  uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
  {
      return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
-@@ -763,6 +958,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -763,6 +1042,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -7249,7 +7622,7 @@ index e60e0ba..a474bdd 100644
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
-@@ -781,6 +977,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -781,6 +1061,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -7257,7 +7630,7 @@ index e60e0ba..a474bdd 100644
                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, top, itop, 65536);
-@@ -797,6 +994,99 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -797,6 +1078,99 @@ bool PS2Runtime::syncCoreSubsystems()
      return true;
  }
  
@@ -7349,15 +7722,15 @@ index e60e0ba..a474bdd 100644
 +    options.upscaledTextures = hostSettings().upscaledTextures;
 +    options.enhanced = hostSettings().enhanced;
 +    options.texturePack = hostTexturePack();
-+    // 16 samples is the most there can be, so 4 times the resolution leaves none for anti-aliasing.
-+    options.samples = std::min(16u, options.scale * options.scale * (hostSettings().antiAliasing ? 4u : 1u));
++    // 32 samples is the most there can be, so from 4 times the resolution there are none for anti-aliasing.
++    options.samples = options.scale > 4u ? 32u : std::min(16u, options.scale * options.scale * (hostSettings().antiAliasing ? 4u : 1u));
 +    return options;
 +}
 +
  bool PS2Runtime::initialize(const char *title)
  {
      try
-@@ -817,10 +1107,18 @@ bool PS2Runtime::initialize(const char *title)
+@@ -817,10 +1191,18 @@ bool PS2Runtime::initialize(const char *title)
  #else
          SetConfigFlags(FLAG_WINDOW_RESIZABLE);
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
@@ -7376,7 +7749,7 @@ index e60e0ba..a474bdd 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1093,6 +1391,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1093,6 +1475,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
                                        elfCrc32,
                                        elfCrc32Valid);
  
@@ -7390,7 +7763,7 @@ index e60e0ba..a474bdd 100644
      RUNTIME_LOG("ELF file loaded successfully. Entry point: 0x" << std::hex << m_cpuContext.pc << std::dec);
      return true;
  }
-@@ -1127,7 +1432,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+@@ -1127,7 +1516,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
      }
      if (normalized.mcRoot.empty())
      {
@@ -7399,7 +7772,7 @@ index e60e0ba..a474bdd 100644
      }
  
      runtimeIoPaths() = normalized;
-@@ -1146,7 +1451,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1146,7 +1535,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
      {
          paths.hostRoot = paths.elfDirectory;
          paths.cdRoot = paths.elfDirectory;
@@ -7408,7 +7781,7 @@ index e60e0ba..a474bdd 100644
      }
  
      setIoPaths(paths);
-@@ -1447,6 +1752,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1447,6 +1836,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
      // this charge bounds straight-line call chains that have no local loop.
      if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
      {
@@ -7416,7 +7789,7 @@ index e60e0ba..a474bdd 100644
          return false;
      }
  
-@@ -1458,6 +1764,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1458,6 +1848,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          }
  
          ctx->pc = targetPc;
@@ -7424,7 +7797,7 @@ index e60e0ba..a474bdd 100644
          return false;
      }
  
-@@ -1485,6 +1792,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1876,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -7432,7 +7805,7 @@ index e60e0ba..a474bdd 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,7 +1800,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,7 +1884,9 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -7443,13 +7816,14 @@ index e60e0ba..a474bdd 100644
      {
          ctx->pc = fallthroughPc;
      }
-@@ -1574,9 +1884,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+@@ -1574,9 +1968,23 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
  
  void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
  {
 -    for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
 +    if (m_memory.hasCompletedDmacCauses())
-+    {
+     {
+-        ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
 +        for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
 +        {
 +            ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
@@ -7458,8 +7832,7 @@ index e60e0ba..a474bdd 100644
 +
 +    // GS interrupts (INTC cause 0); IMR bits 8 and 9 mask SIGNAL and FINISH.
 +    if (g_gsInterruptEvents.load(std::memory_order_relaxed) != 0u)
-     {
--        ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
++    {
 +        const uint32_t events = g_gsInterruptEvents.exchange(0u, std::memory_order_acquire);
 +        const uint32_t masked = static_cast<uint32_t>(m_memory.gs().imr >> 8);
 +        if ((events & ~masked) != 0u)
@@ -7469,7 +7842,7 @@ index e60e0ba..a474bdd 100644
      }
  }
  
-@@ -1902,6 +2226,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
+@@ -1902,6 +2310,12 @@ void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
          normalizedBase = (m_guestHeapSuggestedBase != 0u) ? m_guestHeapSuggestedBase : kGuestHeapDefaultBase;
      }
      m_guestHeapSuggestedBase = normalizedBase;
@@ -7482,7 +7855,7 @@ index e60e0ba..a474bdd 100644
      resetGuestHeapLocked(normalizedBase, guestLimit);
  }
  
-@@ -2061,6 +2391,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
+@@ -2061,6 +2475,10 @@ uint32_t PS2Runtime::guestHeapEnd() const
  uint32_t PS2Runtime::guestHeapLimit() const
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
@@ -7493,7 +7866,7 @@ index e60e0ba..a474bdd 100644
      return m_guestHeapConfigured ? m_guestHeapLimit : m_guestHeapSuggestedBase;
  }
  
-@@ -2315,9 +2649,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
+@@ -2315,9 +2733,21 @@ void PS2Runtime::postEeEvent(EeEvent event)
      m_eeScheduler->postEvent(event);
  }
  
@@ -7516,7 +7889,7 @@ index e60e0ba..a474bdd 100644
  }
  
  [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
-@@ -2470,6 +2816,21 @@ void PS2Runtime::run()
+@@ -2470,6 +2900,22 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -7529,6 +7902,7 @@ index e60e0ba..a474bdd 100644
 +        gpuOptions = rendererOptions();
 +        if (const char *samples = std::getenv("PS2X_SAMPLES"))
 +            gpuOptions.samples = static_cast<uint32_t>(std::max(1, std::atoi(samples)));
++        gpuOptions.sharePictures = sharedPicturesWork(gpuOptions.windowCard);
 +        m_gs.setStreamRenderer(createGSGpuRenderer(m_memory.getGSVRAM(), PS2_GS_VRAM_SIZE, &m_memory.gs(), gpuOptions));
 +    }
 +    largeMovieRenderer(m_gs.streamRenderer());
@@ -7538,7 +7912,7 @@ index e60e0ba..a474bdd 100644
      // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
      // drawing on the game thread.
      {
-@@ -2483,9 +2844,14 @@ void PS2Runtime::run()
+@@ -2483,9 +2929,14 @@ void PS2Runtime::run()
          }
      }
  
@@ -7553,7 +7927,7 @@ index e60e0ba..a474bdd 100644
          try
          {
              m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
-@@ -2502,6 +2868,7 @@ void PS2Runtime::run()
+@@ -2502,6 +2953,7 @@ void PS2Runtime::run()
          {
              std::cerr << "Error during program execution: unknown exception" << std::endl;
          }
@@ -7561,7 +7935,7 @@ index e60e0ba..a474bdd 100644
          gameThreadFinished.store(true, std::memory_order_release); });
  
      uint64_t tick = 0;
-@@ -2541,6 +2908,8 @@ void PS2Runtime::run()
+@@ -2541,6 +2993,8 @@ void PS2Runtime::run()
          });
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -7570,7 +7944,7 @@ index e60e0ba..a474bdd 100644
          UploadFrame(frameTex, this, presentWidth, presentHeight);
  
          BeginDrawing();
-@@ -2549,23 +2918,90 @@ void PS2Runtime::run()
+@@ -2549,23 +3003,98 @@ void PS2Runtime::run()
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
@@ -7595,11 +7969,14 @@ index e60e0ba..a474bdd 100644
              (screenHeight - dstHeight) * 0.5f,
              dstWidth,
              dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
 +        // The picture's fourth byte is not opacity.
 +        rlDrawRenderBatchActive();
 +        rlDisableColorBlend();
-         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        DrawTexturePro(g_sharedSlot >= 0 ? g_sharedTexture : frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
 +        rlDrawRenderBatchActive();
++        if (g_sharedSlot >= 0)
++            leaveSharedPicture(g_sharedSlot);
 +        rlEnableColorBlend();
 +        drawBootLogo();
 +        rlDrawRenderBatchActive(); // or it would be missing in the pictures of scripted runs
@@ -7652,6 +8029,12 @@ index e60e0ba..a474bdd 100644
 +        // The game's menu can change the settings at any time.
 +        if (hostSettings().fullscreen != IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
 +            ToggleBorderlessWindowed();
++        windowIsAlive();
++        if (GSStreamRenderer *stream = m_gs.streamRenderer(); stream && looksFrozen(stream->GameFrames()))
++        {
++            std::cerr << "[freeze] nothing new for 6 s at vblank " << m_memory.gs().vsyncTick.load() << "; " << stream->Status() << std::endl;
++            dumpGuestThreads(m_eeScheduler->snapshot(), m_memory.getRDRAM());
++        }
 +        if (GSStreamRenderer *stream = m_gs.streamRenderer(); stream && !std::getenv("PS2X_SAMPLES"))
 +        {
 +            static GSGpuRendererOptions shown = rendererOptions();
@@ -8033,6 +8416,165 @@ index a3280a8..daa8e7b 100644
                      }
                      else
                      {
+diff --git a/ps2xRuntime/src/lib/shared_picture.cpp b/ps2xRuntime/src/lib/shared_picture.cpp
+new file mode 100644
+index 0000000..2b68c76
+--- /dev/null
++++ b/ps2xRuntime/src/lib/shared_picture.cpp
+@@ -0,0 +1,153 @@
++#include "runtime/shared_picture.h"
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <GL/gl.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace
++{
++    constexpr GLenum kTiling = 0x9580, kOptimal = 0x9584, kDedicated = 0x9581, kOpaqueWin32 = 0x9587, kDeviceLuid = 0x9599, kLayoutShaderRead = 0x9591;
++    constexpr GLenum kRgba8 = 0x8058, kNumExtensions = 0x821D, kSyncDone = 0x9117, kAlreadySignaled = 0x911A, kConditionSatisfied = 0x911C;
++
++    using Sync = struct __GLsync *;
++    const GLubyte *(APIENTRY *getStringi)(GLenum, GLuint);
++    void(APIENTRY *getUnsignedBytev)(GLenum, GLubyte *);
++    void(APIENTRY *createMemoryObjects)(GLsizei, GLuint *);
++    void(APIENTRY *deleteMemoryObjects)(GLsizei, const GLuint *);
++    void(APIENTRY *memoryObjectParameteriv)(GLuint, GLenum, const GLint *);
++    void(APIENTRY *importMemoryWin32Handle)(GLuint, uint64_t, GLenum, void *);
++    void(APIENTRY *texStorageMem2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, uint64_t);
++    void(APIENTRY *genSemaphores)(GLsizei, GLuint *);
++    void(APIENTRY *deleteSemaphores)(GLsizei, const GLuint *);
++    void(APIENTRY *importSemaphoreWin32Handle)(GLuint, GLenum, void *);
++    void(APIENTRY *waitSemaphore)(GLuint, GLuint, const GLuint *, GLuint, const GLuint *, const GLenum *);
++    Sync(APIENTRY *fenceSync)(GLenum, GLbitfield);
++    GLenum(APIENTRY *clientWaitSync)(Sync, GLbitfield, uint64_t);
++    void(APIENTRY *deleteSync)(Sync);
++
++    template <typename Function>
++    bool load(Function &function, const char *name)
++    {
++        function = reinterpret_cast<Function>(wglGetProcAddress(name));
++        return function != nullptr;
++    }
++
++    struct Slot
++    {
++        GLuint texture = 0u, memory = 0u;
++        uint32_t version = 0u;
++        Sync left = nullptr;
++    };
++    std::array<Slot, 8> g_slots;
++
++    bool haveExtension(const char *name)
++    {
++        GLint count = 0;
++        glGetIntegerv(kNumExtensions, &count);
++        for (GLint i = 0; i < count; ++i)
++            if (const GLubyte *text = getStringi(0x1F03, static_cast<GLuint>(i)); text && std::strcmp(reinterpret_cast<const char *>(text), name) == 0)
++                return true;
++        return false;
++    }
++}
++
++bool sharedPicturesWork(std::array<uint8_t, 8> &card)
++{
++    if (std::getenv("PS2X_NOSHARE") || !load(getStringi, "glGetStringi"))
++        return false;
++    for (const char *name : {"GL_EXT_memory_object", "GL_EXT_memory_object_win32", "GL_EXT_semaphore", "GL_EXT_semaphore_win32"})
++        if (!haveExtension(name))
++            return false;
++    if (!load(getUnsignedBytev, "glGetUnsignedBytevEXT") || !load(createMemoryObjects, "glCreateMemoryObjectsEXT") ||
++        !load(deleteMemoryObjects, "glDeleteMemoryObjectsEXT") || !load(memoryObjectParameteriv, "glMemoryObjectParameterivEXT") ||
++        !load(importMemoryWin32Handle, "glImportMemoryWin32HandleEXT") || !load(texStorageMem2D, "glTexStorageMem2DEXT") ||
++        !load(genSemaphores, "glGenSemaphoresEXT") || !load(deleteSemaphores, "glDeleteSemaphoresEXT") ||
++        !load(importSemaphoreWin32Handle, "glImportSemaphoreWin32HandleEXT") || !load(waitSemaphore, "glWaitSemaphoreEXT") ||
++        !load(fenceSync, "glFenceSync") || !load(clientWaitSync, "glClientWaitSync") || !load(deleteSync, "glDeleteSync"))
++        return false;
++    while (glGetError() != GL_NO_ERROR)
++        ;
++    getUnsignedBytev(kDeviceLuid, card.data());
++    return glGetError() == GL_NO_ERROR;
++}
++
++unsigned int openSharedPicture(const SharedPicture &picture)
++{
++    if (picture.slot < 0 || picture.slot >= static_cast<int>(g_slots.size()))
++        return 0u;
++    Slot &slot = g_slots[static_cast<size_t>(picture.slot)];
++    if (slot.version != picture.version && picture.memory)
++    {
++        glDeleteTextures(1, &slot.texture);
++        if (slot.memory)
++            deleteMemoryObjects(1, &slot.memory);
++        slot.texture = slot.memory = 0u;
++        while (glGetError() != GL_NO_ERROR)
++            ;
++        const GLint yes = GL_TRUE;
++        createMemoryObjects(1, &slot.memory);
++        memoryObjectParameteriv(slot.memory, kDedicated, &yes);
++        importMemoryWin32Handle(slot.memory, picture.memorySize, kOpaqueWin32, picture.memory);
++        glGenTextures(1, &slot.texture);
++        glBindTexture(GL_TEXTURE_2D, slot.texture);
++        glTexParameteri(GL_TEXTURE_2D, kTiling, kOptimal);
++        texStorageMem2D(GL_TEXTURE_2D, 1, kRgba8, static_cast<GLsizei>(picture.width), static_cast<GLsizei>(picture.height), slot.memory, 0u);
++        glBindTexture(GL_TEXTURE_2D, 0u);
++        CloseHandle(picture.memory);
++        if (const GLenum error = glGetError(); error != GL_NO_ERROR)
++        {
++            std::fprintf(stderr, "[window] OpenGL cannot open the renderer's picture: error %x\n", error);
++            glDeleteTextures(1, &slot.texture);
++            slot.texture = 0u;
++        }
++        slot.version = picture.version;
++    }
++    if (picture.drawn)
++    {
++        GLuint semaphore = 0u;
++        genSemaphores(1, &semaphore);
++        importSemaphoreWin32Handle(semaphore, kOpaqueWin32, picture.drawn);
++        CloseHandle(picture.drawn);
++        waitSemaphore(semaphore, 0u, nullptr, slot.texture ? 1u : 0u, &slot.texture, &kLayoutShaderRead);
++        deleteSemaphores(1, &semaphore);
++    }
++    return slot.texture;
++}
++
++void leaveSharedPicture(int slot)
++{
++    Slot &left = g_slots[static_cast<size_t>(slot)];
++    if (left.left)
++        deleteSync(left.left);
++    left.left = fenceSync(kSyncDone, 0u);
++}
++
++bool sharedPictureIsFree(int slot)
++{
++    Slot &left = g_slots[static_cast<size_t>(slot)];
++    if (!left.left)
++        return true;
++    const GLenum state = clientWaitSync(left.left, 1u /* flush */, 0u);
++    if (state != kAlreadySignaled && state != kConditionSatisfied)
++        return false;
++    deleteSync(left.left);
++    left.left = nullptr;
++    return true;
++}
++
++void dropSharedPicture(const SharedPicture &picture)
++{
++    if (picture.drawn)
++        CloseHandle(picture.drawn);
++}
++#else
++bool sharedPicturesWork(std::array<uint8_t, 8> &) { return false; }
++unsigned int openSharedPicture(const SharedPicture &) { return 0u; }
++void leaveSharedPicture(int) {}
++bool sharedPictureIsFree(int) { return true; }
++void dropSharedPicture(const SharedPicture &) {}
++#endif
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 index 67d8544..2188b02 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp

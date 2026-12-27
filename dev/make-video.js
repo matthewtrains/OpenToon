@@ -1,7 +1,7 @@
 // node make-video.js <film folder> <drive> <out.mp4> [height]: before-and-after video out of two films of the same drive
 const { execFileSync } = require("child_process"), fs = require("fs"), path = require("path");
 const [folder, drive, out, H = 2160] = process.argv.slice(2), h = +H, W = h * 16 / 9;
-const FF = "C:/Users/matth/OpenToon/build/globs-of-doom/objects/ThirdParty/ffmpeg-prefix/src/ffmpeg_external/bin/ffmpeg.exe";
+const FF = process.env.FFMPEG || path.join(require("os").homedir(), "OpenToon/build/globs-of-doom/objects/ThirdParty/ffmpeg-prefix/src/ffmpeg_external/bin/ffmpeg.exe");
 const parts = [[2.4, 5.2], [9.6, 76.0]], total = parts.reduce((s, p) => s + p[1] - p[0], 0), card = 3.5;
 // Where the dividing line is: [second, part of the width]. Classic is left of it.
 const keys = [[0, 1], [4, 1], [6.5, 0], [13, 0], [15, 0.5], [24, 0.5], [26, 0.2], [29, 0.8], [31, 0.5], [40, 0.5], [42, 0], [48, 0], [50, 1], [53, 1], [55, 0.5], [62, 0.5], [64, 0], [200, 0]];

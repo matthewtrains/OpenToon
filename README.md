@@ -24,9 +24,14 @@ Needed: Windows 10 or 11, a graphics card with Vulkan, [Node.js](https://nodejs.
 3. Press Play. Resolution, upscaled textures, aspect ratio, FPS limit, window and fullscreen can be set in the launcher or in the game under
    Options, Display Settings.
 
+Resolutions go up to 3840x2160. That one draws 32 samples for each pixel of the PlayStation 2 and needs a strong graphics card;
+where the card cannot do it, the game uses 2560x1792 instead.
+
 Upscaled textures are optional. The launcher makes them from your disc (Settings, Make upscaled textures) with
-[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), which it downloads for that. An FPS limit of 120 shows more
-pictures without changing the speed of the game; it takes a fast processor.
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), which it downloads for that. Krusty Krab's letters are not
+enlarged as pictures: their outlines are worked out from the disc's own font.
+
+An FPS limit of 120 shows more pictures without changing the speed of the game; it takes a fast processor.
 
 When it starts, the launcher asks GitHub whether there is a newer version, and offers to install it. Afterwards "Update
 game" builds the game with it.
@@ -38,8 +43,8 @@ Games, saves (`mc0`) and settings are in `%USERPROFILE%\OpenToon\games`. Xbox an
 - `launcher/`: the launcher
 - `games/<game>/`: what is specific to a game: disc version, SDK functions, fixes and added menus
 - `patches/`: changes to PS2Recomp and paraLLEl-GS, written by `tools/make-patch.sh`
-- `tools/port.js`: disc image to finished game, used by the launcher. Next to it: the texture upscaler, the
-  updater and what makes a release
+- `tools/port.js`: disc image to finished game, used by the launcher. Next to it: the texture upscaler, what draws the
+  textures of the Enhanced setting, the updater and what makes a release
 - `dev/`: tools for development: scripted test runs, disassembler, comparisons
 - `installer/`, `.github/`: GitHub builds the setup program and the portable zip; a tag like `v0.2.0` makes a release
 

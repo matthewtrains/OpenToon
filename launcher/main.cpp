@@ -696,8 +696,9 @@ namespace
                 changed |= picked >= 0;
                 return picked;
             };
-            if (const int i = choice("Resolution", {"640 x 448 (PlayStation 2)", "1280 x 896", "2560 x 1792 (4K class)"}, set.resolution >= 4 ? 2 : set.resolution - 1); i >= 0)
-                set.resolution = 1 << i;
+            if (const int i = choice("Resolution", {"640 x 448 (PlayStation 2)", "1280 x 896", "2560 x 1792", "3840 x 2160 (4K, needs a strong graphics card)"},
+                                     set.resolution >= 6 ? 3 : set.resolution >= 4 ? 2 : set.resolution - 1); i >= 0)
+                set.resolution = i == 3 ? 6 : 1 << i;
             constexpr const char *kAspects[] = {"4:3", "16:9", "21:9", "auto"};
             const auto aspect = std::find(std::begin(kAspects), std::end(kAspects), set.aspect);
             if (const int i = choice("Aspect ratio", {"4:3 (PlayStation 2)", "16:9", "21:9", "Same as the window"}, aspect == std::end(kAspects) ? -1 : static_cast<int>(aspect - kAspects)); i >= 0)
