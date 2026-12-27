@@ -4303,10 +4303,10 @@ index 9281d5f..1ee26bd 100644
  
 diff --git a/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
 new file mode 100644
-index 0000000..0a8ac1a
+index 0000000..8adbe1b
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gpu_renderer.cpp
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,703 @@
 +#include "runtime/gs/gs_stream_renderer.h"
 +
 +#if PS2X_HAS_PARALLEL_GS
@@ -4571,9 +4571,8 @@ index 0000000..0a8ac1a
 +                std::memcpy(picture.pixels.data(), mapped, picture.pixels.size());
 +                film.add(frame.film, picture.pixels.data(), picture.width, picture.height);
 +                m_device->unmap_host_buffer(*frame.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
-+                frame = {};
-+
 +                lock.lock();
++                m_fetched.push_back(std::move(frame));
 +                if (m_pictures.size() >= kMaxWaitingPictures)
 +                {
 +                    m_spare.push_back(std::move(m_pictures.front().pixels));
@@ -4659,12 +4658,19 @@ index 0000000..0a8ac1a
 +            m_gs = std::make_unique<GSInterface>();
 +            GSOptions gsOptions{};
 +            gsOptions.super_sampling = superSampling(samples);
++            gsOptions.super_sampled_textures = true; // games copy the finished picture: without this the copy has the PS2's resolution
 +            gsOptions.dynamic_super_sampling = true;
 +            if (!m_gs->init(m_device.get(), gsOptions))
 +                return false;
 +            std::memcpy(m_gs->map_vram_write(0, kVramSize), vram.data(), kVramSize);
 +            m_gs->end_vram_write(0, kVramSize);
 +            m_gs->reset_context_state();
++            if (const char *shift = std::getenv("PS2X_FILM_SHIFT")) // "x,y" in 16ths of a PS2 pixel: for films made of several passes
++            {
++                int x = 0, y = 0;
++                if (std::sscanf(shift, "%d,%d", &x, &y) == 2)
++                    m_gs->set_picture_shift({x, y});
++            }
 +            UseTexturePack();
 +            std::fprintf(stderr, "[gs] drawing on the GPU: %s, %u sample(s) per pixel\n", m_context.get_gpu_props().deviceName, samples);
 +            return true;
@@ -4695,6 +4701,8 @@ index 0000000..0a8ac1a
 +                m_frameReady.notify_one();
 +                fetcher.join();
 +                m_frames.clear();
++                m_fetched.clear();
++                m_spareBuffers.clear();
 +            }
 +            if (m_device)
 +                m_device->wait_idle();
@@ -4781,7 +4789,7 @@ index 0000000..0a8ac1a
 +                return 0u;
 +            case Kind::Options:
 +                m_gs->flush();
-+                m_gs->set_super_sampling_rate(superSampling(header.size), true, false);
++                m_gs->set_super_sampling_rate(superSampling(header.size), true, true);
 +                m_scale = static_cast<uint32_t>(header.value & 255u);
 +                if (m_scale * m_scale > header.size)
 +                    m_scale = 1u;
@@ -4885,15 +4893,10 @@ index 0000000..0a8ac1a
 +            }
 +            if (result.image)
 +            {
-+                Frame frame;
++                Frame frame = FetchedFrame(static_cast<VkDeviceSize>(result.image->get_width()) * result.image->get_height() * 4u);
 +                frame.film = v.film;
 +                frame.width = result.image->get_width();
 +                frame.height = result.image->get_height();
-+                Vulkan::BufferCreateInfo bufferInfo{};
-+                bufferInfo.domain = Vulkan::BufferDomain::CachedHost;
-+                bufferInfo.size = static_cast<VkDeviceSize>(frame.width) * frame.height * 4u;
-+                bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-+                frame.buffer = m_device->create_buffer(bufferInfo);
 +                auto cmd = m_device->request_command_buffer();
 +                cmd->copy_image_to_buffer(*frame.buffer, *result.image, 0, {}, {frame.width, frame.height, 1}, 0, 0,
 +                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
@@ -4911,6 +4914,40 @@ index 0000000..0a8ac1a
 +                m_frameReady.notify_one();
 +            }
 +            m_device->next_frame_context();
++        }
++
++        // A frame whose picture has been fetched, for the next one, or a new one. Only the renderer's thread may let go of
++        // anything that belongs to the device: Granite frees some of its own buffers without a lock, and another thread doing so
++        // at the same time damaged its lists, which crashed the driver every now and then.
++        Frame FetchedFrame(VkDeviceSize size)
++        {
++            std::vector<Frame> fetched;
++            {
++                std::lock_guard<std::mutex> lock(m_frameMutex);
++                fetched.swap(m_fetched);
++            }
++            Frame frame;
++            for (Frame &old : fetched)
++            {
++                old.fence.reset();
++                if (old.buffer->get_create_info().size == size && m_spareBuffers.size() < kMaxWaitingPictures + 1u)
++                    m_spareBuffers.push_back(std::move(old.buffer));
++            }
++            while (!m_spareBuffers.empty() && !frame.buffer)
++            {
++                if (m_spareBuffers.back()->get_create_info().size == size)
++                    frame.buffer = std::move(m_spareBuffers.back());
++                m_spareBuffers.pop_back();
++            }
++            if (!frame.buffer)
++            {
++                Vulkan::BufferCreateInfo info{};
++                info.domain = Vulkan::BufferDomain::CachedHost;
++                info.size = size;
++                info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++                frame.buffer = m_device->create_buffer(info);
++            }
++            return frame;
 +        }
 +
 +        const GSRegisters *m_regs = nullptr;
@@ -4948,6 +4985,8 @@ index 0000000..0a8ac1a
 +        std::condition_variable m_pictureReady;
 +        static constexpr size_t kMaxWaitingPictures = 2u; // the oldest is left out when showing them falls behind
 +        std::deque<Frame> m_frames;                       // handed to the GPU
++        std::vector<Frame> m_fetched;                     // copied, to be let go by the renderer's thread
++        std::vector<Vulkan::BufferHandle> m_spareBuffers; // used by the renderer's thread only
 +        std::deque<Picture> m_pictures;                   // ready to be shown
 +        std::vector<std::vector<uint8_t>> m_spare;
 +        bool m_stopFetching = false;
