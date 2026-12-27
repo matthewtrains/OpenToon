@@ -4,8 +4,14 @@ const fs = require('fs'), path = require('path'), { hash, uploaded, uploadedPale
 
 // What to draw, by the name of the texture on the disc
 const recipes = [
-  { names: /^hotrod_(roadtexture|road_line|roadmarkings|roadlines|road_start|roadsideturns|roadsideturnstga)$/, base: [99, 105, 107], surface: asphalt },
+  { names: /^hotrod_(roadtexture|road_line|roadmarkings|roadlines|road_start|roadsideturns|roadsideturnstga)$/, base: [99, 105, 107], surface: asphalt, wet: damp },
   { names: /^hotrod_sand(texture|edge)$/, base: [160, 194, 134], whole: grass }, // the pale ground beside the road, which the game tints green
+];
+
+// The things that give light, with how much. Their light has the colour of the texture.
+const lights = [
+  { names: /^(hotrod_(red_flame|windflames|wallredflames|flameeffect|greenflame|flamered)|t_hotrod_(torchflames|flames2)|t_carfire_flame|t_rocket[_ ]flame.*|t_explosionfire.*|freefall_torch_flame01|t_comichero_torchflames)$/, strength: 1.3 },
+  { names: /^(hotrod_carflame_alt|hotrod_boost|t_chase_tankglow_fx|t_hotrod_tyre_bounce_spark|spark v?hot|testsprk2)$/, strength: 1.6 },
 ];
 
 const mix = (a, b, t) => a + (b - a) * t, clamp = v => Math.max(0, Math.min(1, v)), step = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
@@ -42,6 +48,9 @@ let lawn; function grass(px, py) {
   const o = (py % N * N + px % N) * 3; return [lawn[o], lawn[o + 1], lawn[o + 2]];
 }
 
+// How wet the road is there, from 0 to 1: a few flat patches with soft edges, and otherwise a trace.
+function damp(x, y) { const bend = layers(x, y, 6, 205, 3) - 0.5, v = layers((x + bend * 0.12 + 1) % 1, (y + bend * 0.12 + 1) % 1, 2, 211, 4); return 0.12 + 0.88 * step(0.665, 0.74, v); }
+
 function draw(t, recipe) {
   const { width: w, height: h, rgba } = t, W = w * SCALE, H = h * SCALE, out = Buffer.alloc(W * H * 4), n = w * h, paint = new Float32Array(n), see = new Float32Array(n), full = 255;
   for (let i = 0; i < n; i++) { const c = [0, 1, 2].map(k => rgba[i * 4 + k] - recipe.base[k]); paint[i] = step(26, 46, Math.max(...c.map(Math.abs))); see[i] = rgba[i * 4 + 3] / full; }
@@ -52,6 +61,7 @@ function draw(t, recipe) {
     p /= sum; a /= sum; if (recipe.whole) { const o = (y * W + x) * 4; recipe.whole(x, y).forEach((l, z) => { out[o + z] = Math.round(Math.max(0, Math.min(255, recipe.base[z] * l))); }); out[o + 3] = Math.round(128 * (clear ? step(0.35, 0.65, a) : a)); continue; }
     const [light, worn] = recipe.surface((x + 0.5) / W, (y + 0.5) / H), covered = step(0.40, 0.60, p) * (1 - 0.8 * worn * step(60, 120, (r + g + b) / near / 3)), grain = 0.90 + 0.22 * (light - 0.8), o = (y * W + x) * 4;
     [r, g, b].forEach((c, z) => { out[o + z] = Math.round(Math.max(0, Math.min(255, mix(recipe.base[z] * light, c / near * grain, covered)))); });
+    if (recipe.wet && (!clear || !soft && a > 0.9)) { out[o + 3] = 129 + Math.round(6 * recipe.wet((x + 0.5) / W, (y + 0.5) / H)); continue; } // see scene_gather.comp
     out[o + 3] = Math.round(128 * (clear && !soft ? step(0.35, 0.65, a) : a)); // 128 is opaque on the PS2
   }
   return { width: W, height: H, data: out };
@@ -68,6 +78,10 @@ if (require.main === module) {
       let { width: w, height: h, data: p } = draw(t, recipe); if (show) fs.writeFileSync(path.join(show, t.name + '.png'), require('./trb.js').png(w, h, Buffer.from(p.map((v, i) => i % 4 === 3 ? 255 : v))));
       const levels = []; for (;;) { levels.push(bc7(levels.length ? calm(p, w, h) : p, w, h)); if (w <= 4 || h <= 4) break; p = half(p, w, h); w >>= 1; h >>= 1; }
       made.set(key, { t, id, levels }); console.log(t.name); } }
+  const lamps = new Map();
+  for (const f of disc.files) { const l = lights.find(l => l.names.test(f.name)); if (!l) continue; for (const t of f.textures(disc.read(f.at, f.size))) { const sum = [0, 0, 0]; for (let i = 0; i < t.rgba.length; i += 4) for (let c = 0; c < 3; c++) sum[c] += t.rgba[i + c] * t.rgba[i + 3] * Math.max(t.rgba[i], t.rgba[i + 1], t.rgba[i + 2]); const top = Math.max(...sum, 1);
+    lamps.set([...hash(uploaded(t)), ...hash(uploadedPalette(t))].map(v => (v >>> 0).toString(16).padStart(8, "0")).join(""), sum.map(v => (v / top * l.strength).toFixed(3)).join(" ") + " " + t.name); } }
+  fs.writeFileSync(path.join(path.dirname(out), "enhanced.lights"), [...lamps].map(e => e.join(" ")).join("\n") + "\n");
   const list = [...made.values()]; let at = 16 + list.length * 40; const head = Buffer.alloc(at); head.write('OTTX'); head.writeUInt32LE(1, 4); head.writeUInt32LE(list.length, 8);
   list.forEach(({ t, id, levels }, i) => { const o = 16 + i * 40, size = levels.reduce((s, l) => s + l.length, 0); id.forEach((v, k) => head.writeUInt32LE(v >>> 0, o + k * 4)); head.writeUInt16LE(t.width, o + 16); head.writeUInt16LE(t.height, o + 18); head.writeUInt16LE(SCALE, o + 20); head.writeUInt16LE(levels.length, o + 22); head.writeBigUInt64LE(BigInt(at), o + 24); head.writeUInt32LE(size, o + 32); head.writeUInt32LE(t.type, o + 36); at += size; });
   fs.writeFileSync(out + '.part', Buffer.concat([head, ...list.flatMap(m => m.levels)])); fs.renameSync(out + '.part', out); console.log(`${list.length} textures, ${(at / 1e6).toFixed(0)} MB`);
