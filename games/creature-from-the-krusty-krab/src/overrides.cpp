@@ -3,13 +3,25 @@
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/guest_memory_layout.h"
 #include "runtime/host_window_title.h"
 
 namespace
 {
-    void applyKrustyKrab(PS2Runtime &)
+    void applyKrustyKrab(PS2Runtime &runtime)
     {
         setHostWindowTitle("SpongeBob SquarePants: Creature from the Krusty Krab");
+
+        // The game claims nearly its whole heap as one pool for its own allocator.
+        g_guestMemoryLayout.guestManagesHeap = true;
+
+        // The engine's own log: its text went to the development kit.
+        ps2_game_overrides::bindAddressHandler(runtime, 0x0043f858u, "printf");
+
+        // The streaming driver on the sound processor calls the game when a file has arrived. The game's own request
+        // loop answers; only the packet for the answer comes from the runtime.
+        ps2_game_overrides::bindAddressHandler(runtime, 0x004eaa08u, "sceRpcGetFPacket");
+        ps2_game_overrides::bindAddressHandler(runtime, 0x004eaa38u, "sceRpcGetFPacket2");
     }
 }
 

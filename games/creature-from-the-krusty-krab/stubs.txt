@@ -45,3 +45,13 @@ ret0@0x004ee0e8
 # --- the display setup reads the parameter block that the game's own copy fills in (field or frame mode)
 -sceGsResetGraph@0x004ef900
 
+# --- the streaming driver calls the game: the game's own server loop answers
+-sceSifRpcLoop@0x004eb4f0
+-sceSifGetNextRequest@0x004eb2d0
+-sceSifExecRequest@0x004eb328
+
+# --- display setup: the game's own reset function above keeps the mode, so the code that reads it must be its own too
+-sceGsSetDefDispEnv@0x004efb50
+-sceGsSetDefDrawEnv@0x004efec8
+-sceGsSetDefDrawEnv2@0x004f0ab0
+-sceGszbufaddr@0x004f0c90
