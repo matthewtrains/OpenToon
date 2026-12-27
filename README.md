@@ -34,7 +34,8 @@ enlarged as pictures: their outlines are worked out from the disc's own font.
 An FPS limit of 120 shows more pictures without changing the speed of the game; it takes a fast processor.
 
 When it starts, the launcher asks GitHub whether there is a newer version, and offers to install it. Afterwards "Update
-game" builds the game with it.
+game" builds the game with it. "Make the textures again" in its settings does the same for the
+upscaled textures.
 
 Games, saves (`mc0`) and settings are in `%USERPROFILE%\OpenToon\games`. Xbox and PlayStation controllers work.
 

@@ -752,6 +752,16 @@ namespace
                 ImGui::PopTextWrapPos();
                 ImGui::EndGroup();
             }
+            else
+            {
+                // A newer version may make them better.
+                place("After an update");
+                ImGui::BeginDisabled(m_builder.running() || game.disc.empty() || game.process->running());
+                if (ImGui::Button("Make the textures again", {width, 0.0f}))
+                    makeTextures();
+                ImGui::EndDisabled();
+                ImGui::EndGroup();
+            }
             if (changed)
             {
                 saveHostSettings(installed(game) / "settings.ini", set);
