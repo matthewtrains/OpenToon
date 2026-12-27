@@ -12,7 +12,7 @@ index 798e416..fb8c906 100644
  target_compile_options(parallel-gs PRIVATE ${PARALLEL_GS_CXX_FLAGS})
  target_link_libraries(parallel-gs PUBLIC granite-vulkan granite-math)
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..fee7d48 100644
+index ea00016..1c8c910 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -5,6 +5,8 @@
@@ -170,7 +170,7 @@ index ea00016..fee7d48 100644
  void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
  {
  	if (!get_and_clear_dirty_flag(STATE_DIRTY_PRIM_TEMPLATE_BIT))
-@@ -2479,6 +2583,183 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
+@@ -2479,6 +2583,203 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
  	return FBFeedbackMode::Pixel;
  }
  
@@ -193,6 +193,7 @@ index ea00016..fee7d48 100644
 +	{
 +		if (!scene.complete)
 +			apply_scene_effect(SceneEffect::Kind::Light);
++		read_back_fbp = scene.fbp;
 +		scene = {};
 +		return;
 +	}
@@ -281,7 +282,8 @@ index ea00016..fee7d48 100644
 +	float distance = 1.0f / nearness;
 +	vec2 focal = vec2(325.0f / 640.0f * float(scene.width), 303.0f / 448.0f * float(scene.height));
 +	area *= distance * distance / (focal.x * focal.y);
-+	if (area <= 0.0f)
++	// Something endlessly far away would give a light without a size or place, and those cannot be put in order.
++	if (!(area > 0.0f) || !(area * distance < 1e30f))
 +		return;
 +	vec3 place = vec3((center - 0.5f * vec2(float(scene.width), float(scene.height))) / focal, 1.0f) * distance;
 +	vec4 shine = vec4(color.xyz() * vec3(light.color[0], light.color[1], light.color[2]) * color.w, 0.0f) * area;
@@ -350,11 +352,29 @@ index ea00016..fee7d48 100644
 +	tracker.flush_render_pass(FlushReason::FBPointer);
 +	renderer.apply_scene_effect(effect);
 +}
++// The game's own bloom takes a small copy of the picture, darkens it a little, blurs it and adds it to the picture. Some levels
++// add all of it, which turns everything bright into plain white: made for the televisions of the time. This limits how much.
++uint32_t GSInterface::get_enhanced_blend_factor(const VertexPosition *pos, const VertexAttribute *attr) const
++{
++	constexpr uint32_t MostBloom = 0x30;
++	constexpr uint32_t AddTexture = 0x68; // (texture - 0) * factor + picture
++	auto &prim = registers.prim.desc;
++	auto &ctx = registers.ctx[prim.CTXT];
++	uint32_t factor = ctx.alpha.desc.FIX;
++	if (factor <= MostBloom || !prim.TME || !prim.ABE || !prim.FST || uint8_t(ctx.alpha.words[0]) != AddTexture ||
++	    ctx.frame.desc.FBP != read_back_fbp || ctx.tex0.desc.TBP0 == read_back_fbp * PGS_BLOCKS_PER_PAGE ||
++	    ctx.tex0.desc.TBW >= ctx.frame.desc.FBW)
++		return factor;
++	// The copy is smaller than the picture, so its pixels are drawn larger.
++	int height = std::abs(pos[0].pos.y - pos[1].pos.y) >> PGS_SUBPIXEL_BITS;
++	int lines = std::abs(int(attr[0].uv.y) - int(attr[1].uv.y)) >> 4;
++	return height > lines + lines / 2 ? MostBloom : factor;
++}
 +
  template <bool list_primitive, bool fan_primitive, bool quad, unsigned num_vertices>
  void GSInterface::drawing_kick_append()
  {
-@@ -2520,6 +2801,10 @@ void GSInterface::drawing_kick_append()
+@@ -2520,6 +2821,10 @@ void GSInterface::drawing_kick_append()
  		}
  	}
  
@@ -365,7 +385,19 @@ index ea00016..fee7d48 100644
  	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
  	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
  
-@@ -2815,17 +3100,54 @@ void GSInterface::drawing_kick_append()
+@@ -2690,7 +2995,10 @@ void GSInterface::drawing_kick_append()
+ 	prim_attr.state = prim_state.state;
+ 	prim_attr.fbmsk = ctx.frame.desc.FBMSK;
+ 	prim_attr.fogcol = registers.fogcol.words[0];
+-	prim_attr.alpha = (ctx.alpha.desc.FIX << ALPHA_AFIX_OFFSET) |
++	uint32_t blend_factor = ctx.alpha.desc.FIX;
++	if (quad && watching_scene)
++		blend_factor = get_enhanced_blend_factor(pos, attr);
++	prim_attr.alpha = (blend_factor << ALPHA_AFIX_OFFSET) |
+ 	                  (ctx.test.desc.AREF << ALPHA_AREF_OFFSET);
+ 
+ 	if (quad)
+@@ -2815,17 +3123,54 @@ void GSInterface::drawing_kick_append()
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
  		tracker.mark_fb_write(fb_rect);
@@ -420,7 +452,7 @@ index ea00016..fee7d48 100644
  	prim_attr.bb = i16vec4(bb);
  
  	TRACE("Primitive", prim_attr);
-@@ -3015,6 +3337,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3015,6 +3360,20 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
  		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
  
@@ -441,7 +473,7 @@ index ea00016..fee7d48 100644
  		// This is an arbitrarily chosen value to deal with known problematic games.
  		constexpr uint32_t CopyCacheHazardLimit = 400;
  
-@@ -3205,6 +3541,8 @@ void GSInterface::init_transfer()
+@@ -3205,6 +3564,8 @@ void GSInterface::init_transfer()
  		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
  
  		transfer_state.copy.needs_shadow_vram = tracker.mark_transfer_copy(dst_rect, src_rect);
@@ -451,7 +483,7 @@ index ea00016..fee7d48 100644
  		renderer.copy_vram(transfer_state.copy, dst_rect);
  		invalidate_promoted_backbuffer(transfer_state.copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..52c25e5 100644
+index 9f05da8..eb139a7 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -6,6 +6,7 @@
@@ -482,7 +514,7 @@ index 9f05da8..52c25e5 100644
  	void set_super_sampling_rate(SuperSampling super_sampling, bool ordered_grid, bool super_sampled_textures);
  	void set_debug_mode(const DebugMode &mode);
  	void set_hacks(const Hacks &hacks);
-@@ -320,6 +327,22 @@ private:
+@@ -320,6 +327,25 @@ private:
  
  	PageTracker tracker;
  	GSRenderer renderer;
@@ -497,6 +529,9 @@ index 9f05da8..52c25e5 100644
 +		float near_z[2], far_z[2]; // 1 / distance and z
 +		std::vector<SceneLight> lights;
 +	} scene = {};
++	// Where the game drew the scene whose picture it last read back, as it does for its own bloom.
++	uint32_t read_back_fbp = UINT32_MAX;
++	uint32_t get_enhanced_blend_factor(const VertexPosition *pos, const VertexAttribute *attr) const;
 +	void watch_scene(const VertexPosition *pos, const VertexAttribute *attr, uint32_t num_vertices);
 +	void add_scene_light(const VertexPosition *pos, const VertexAttribute *attr, uint32_t num_vertices, const TextureReplacer::Light &light);
 +	void apply_scene_effect(SceneEffect::Kind kind);

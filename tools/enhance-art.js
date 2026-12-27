@@ -76,5 +76,19 @@ module.exports = ({ mix, step, layers, random }) => {
     }
     return { width: W, height: W, data: out };
   }
-  return { banner, wall };
+
+  // --- A wisp of fire ---
+  // The game adds dozens of these on top of each other. Hardly any blue and less green than red: where few overlap that gives red and
+  // orange, where many do yellow, and white only in the middle.
+  function fire(t, scale) {
+    const W = t.width * scale, out = Buffer.alloc(W * W * 4), bend = tile(3, 311, 4), curl = tile(4, 317, 4), thread = tile(7, 331, 4);
+    for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+      const u = (x + 0.5) / W, v = (y + 0.5) / W, X = u + (at(bend, u, v) - 0.5) * 0.42, Y = v + (at(curl, u, v) - 0.5) * 0.42;
+      const far = Math.hypot(X - 0.5, Y - 0.5) / 0.46, edge = step(1, 0.90, Math.hypot(u - 0.5, v - 0.5) / 0.5);
+      const threads = step(0.30, 0.72, at(thread, X * 0.9 + 0.1, Y * 0.9 + 0.3)), heat = Math.max(0, 1 - far) * (0.35 + 0.95 * threads) * edge, o = (y * W + x) * 4;
+      const hot = Math.min(1, heat * 1.3); out[o] = byte(mix(150, 255, hot)); out[o + 1] = byte(mix(28, 128, hot)); out[o + 2] = byte(mix(3, 26, hot * hot)); out[o + 3] = Math.round(128 * Math.min(1, heat * 0.78));
+    }
+    return { width: W, height: W, data: out };
+  }
+  return { banner, wall, fire };
 };

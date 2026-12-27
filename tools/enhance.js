@@ -10,13 +10,15 @@ const recipes = [
   { names: /^hud_(speedo|lapdial|timerbar|timerbar_extender|pipe1|pipe1_zeepickup|pipe1_bmovie|newneedle|bubble)$/, shapes: 'display' },
   { names: /^hotrod_greymetal_check$/, scale: 16, shapes: 'wall' },
   { names: /^newzees(_red|_gold_glow)?$/, shapes: 'pickup' },
+  { names: /^spark hot$/, shapes: 'fire' }, // the fire of the rockets
 ];
 
 
 // The things that give light, with how much. Their light has the colour of the texture.
 const lights = [
   { names: /^(hotrod_(red_flame|windflames|wallredflames|flameeffect|greenflame|flamered)|t_hotrod_(torchflames|flames2)|t_carfire_flame|t_rocket[_ ]flame.*|t_explosionfire.*|freefall_torch_flame01|t_comichero_torchflames)$/, strength: 1.3 },
-  { names: /^(hotrod_carflame_alt|hotrod_boost|t_chase_tankglow_fx|t_hotrod_tyre_bounce_spark|spark v?hot|testsprk2)$/, strength: 1.6 },
+  { names: /^(hotrod_carflame_alt|hotrod_boost|t_chase_tankglow_fx|t_hotrod_tyre_bounce_spark|spark vhot|testsprk2)$/, strength: 1.6 },
+  { names: /^spark hot$/, strength: 0.4 },
 ];
 
 const mix = (a, b, t) => a + (b - a) * t, clamp = v => Math.max(0, Math.min(1, v)), step = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };

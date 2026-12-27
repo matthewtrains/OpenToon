@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -49,6 +50,22 @@ namespace
         setRate(rdram, ctx, runtime);
     }
 
+    constexpr uint32_t kStartLevel = 0x0028b780u, kFirstLevelName = 0x00531e38u;
+    constexpr uint32_t kFreeMemory = 0x000ff000u; // below the program, where only the console's own kernel would be
+    Function g_startLevel;
+
+    void startLevel(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kStartLevel && getRegU32(ctx, 5) == kFirstLevelName)
+        {
+            char name[64] = {};
+            std::strncpy(name, std::getenv("PS2X_LEVEL"), sizeof(name) - 1u);
+            std::memcpy(rdram + kFreeMemory, name, sizeof(name));
+            SET_GPR_U32(ctx, 5, kFreeMemory);
+        }
+        g_startLevel(rdram, ctx, runtime);
+    }
+
     void applyKrustyKrab(PS2Runtime &runtime)
     {
         setHostWindowTitle("SpongeBob SquarePants: Creature from the Krusty Krab");
@@ -75,6 +92,14 @@ namespace
         {
             g_changeLevel = runtime.lookupFunction(kChangeLevel);
             runtime.replaceFunction(kChangeLevel, changeLevel);
+        }
+
+        // For test runs: PS2X_LEVEL="SB 2_0" makes a new game start there instead of in the first race. The names are those of the
+        // "_world" packages on the disc.
+        if (std::getenv("PS2X_LEVEL") != nullptr)
+        {
+            g_startLevel = runtime.lookupFunction(kStartLevel);
+            runtime.replaceFunction(kStartLevel, startLevel);
         }
 
         // The streaming driver on the sound processor calls the game when a file has arrived. The game's own request
