@@ -250,12 +250,17 @@ class Program {
       // upper
       const id = tmp++; let result = null, resultKnown = 0, newClip = null;
       const vs = () => norm(`vf${u.fs}`, u.fs, u.dest);
-      if (u.fmac || u.kind === 'max' || u.kind === 'mini') {
+      if (u.kind === 'max' || u.kind === 'mini') { // compare the bits: programs also copy whole numbers with MAX vf, vf
+        const B = u.src === 'bc' ? `vuBC<${u.bc}>(vf${u.ft})` : u.src === 'i' ? `_mm_set1_ps(${imm})` : `vf${u.ft}`;
+        result = `${u.kind === 'max' ? 'vuMax' : 'vuMin'}(vf${u.fs}, ${B})`;
+        const other = u.src === 'bc' ? ((known[u.ft] & lane(u.bc)) ? 15 : 0) : u.src === 'i' ? 0 : known[u.ft];
+        resultKnown = u.dest & known[u.fs] & other;
+      } else if (u.fmac) {
         const a = vs(), B = u.src === 'bc' ? `vuBC<${u.bc}>(${norm(`vf${u.ft}`, u.ft, lane(u.bc))})` : u.src === 'q' ? `_mm_set1_ps(${q})` : u.src === 'i' ? `_mm_set1_ps(${imm})` : norm(`vf${u.ft}`, u.ft, u.dest);
         const mul = () => `_mm_mul_ps(${a}, ${B})`;
         const cross = () => `_mm_mul_ps(vuYZX(${norm(`vf${u.fs}`, u.fs, 14)}), vuZXY(${norm(`vf${u.ft}`, u.ft, 14)}))`;
         result = { add: () => `_mm_add_ps(${a}, ${B})`, sub: () => `_mm_sub_ps(${a}, ${B})`, mul, madd: () => `_mm_add_ps(acc, ${mul()})`, msub: () => `_mm_sub_ps(acc, ${mul()})`,
-          max: () => `_mm_max_ps(${a}, ${B})`, mini: () => `_mm_min_ps(${a}, ${B})`, opmula: () => `vuXYZ0(${cross()})`, opmsub: () => `vuXYZ0(_mm_sub_ps(acc, ${cross()}))` }[u.kind]();
+          opmula: () => `vuXYZ0(${cross()})`, opmsub: () => `vuXYZ0(_mm_sub_ps(acc, ${cross()}))` }[u.kind]();
         resultKnown = u.dest;
       } else if (u.kind === 'abs') { result = `_mm_and_ps(${vs()}, vuAbsMask())`; resultKnown = u.dest; }
       else if (u.kind === 'itof') { result = `vuItof<${u.shift}>(vf${u.fs})`; resultKnown = u.dest; }

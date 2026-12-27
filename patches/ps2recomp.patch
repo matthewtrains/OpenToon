@@ -2252,10 +2252,10 @@ index 0000000..41f3d85
 +#endif
 diff --git a/ps2xRuntime/include/runtime/vu1_native_ops.h b/ps2xRuntime/include/runtime/vu1_native_ops.h
 new file mode 100644
-index 0000000..4a25803
+index 0000000..857a7a0
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/vu1_native_ops.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,148 @@
 +#ifndef PS2_VU1_NATIVE_OPS_H
 +#define PS2_VU1_NATIVE_OPS_H
 +
@@ -2288,6 +2288,19 @@ index 0000000..4a25803
 +    __asm__("" : "+x"(value));
 +#endif
 +    return value;
++}
++
++// MAX and MINI compare the bits as sign and magnitude and keep them as they are, whole numbers included.
++inline __m128 vuMax(__m128 a, __m128 b)
++{
++    const __m128i x = _mm_castps_si128(a), y = _mm_castps_si128(b);
++    return _mm_blendv_ps(_mm_castsi128_ps(_mm_max_epi32(x, y)), _mm_castsi128_ps(_mm_min_epi32(x, y)), _mm_and_ps(a, b));
++}
++
++inline __m128 vuMin(__m128 a, __m128 b)
++{
++    const __m128i x = _mm_castps_si128(a), y = _mm_castps_si128(b);
++    return _mm_blendv_ps(_mm_castsi128_ps(_mm_min_epi32(x, y)), _mm_castsi128_ps(_mm_max_epi32(x, y)), _mm_and_ps(a, b));
 +}
 +
 +inline float vuNormal(float value) { return _mm_cvtss_f32(vuN(_mm_set_ss(value))); }
@@ -7944,6 +7957,97 @@ index 0000000..ed06266
 +    m_activeMemory->submitGifPacket(GifPathId::Path1, packet, size);
 +    return size / 8u - 1u; // two cycles for each quadword; the cycle of the XGKICK counts
 +}
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+index 6974254..2b53fb0 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+@@ -1,6 +1,7 @@
+ #include "runtime/ps2_vu1.h"
+ #include "ps2_vu1_detail.h"
+ 
++#include <bit>
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+@@ -21,6 +22,18 @@ namespace
+ // ============================================================================
+ // Upper instructions (FMAC pipeline)
+ // ============================================================================
++namespace
++{
++    // MAX and MINI compare the bits as sign and magnitude and keep them as they are: programs also use
++    // MAX vf, vf to copy whole numbers, which as floats would be denormals.
++    float pickByBits(float a, float b, bool larger)
++    {
++        const int32_t x = std::bit_cast<int32_t>(a), y = std::bit_cast<int32_t>(b);
++        const bool bothNegative = (x & y) < 0;
++        return ((x > y) == (larger != bothNegative)) ? a : b;
++    }
++}
++
+ void VU1Interpreter::execUpper(uint32_t instr)
+ {
+     m_currentUpperInstruction = instr;
+@@ -99,9 +112,9 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x12:
+     case 0x13: // MAXbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        const float bc = m_state.vf[ft][op & 3];
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > bc) ? vs[c] : bc;
++            result[c] = pickByBits(m_state.vf[fs][c], bc, true);
+         applyDest(vd, result, dest);
+         return;
+     }
+@@ -110,9 +123,9 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     case 0x16:
+     case 0x17: // MINIbc
+     {
+-        float bc = broadcast(vt, op & 3);
++        const float bc = m_state.vf[ft][op & 3];
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < bc) ? vs[c] : bc;
++            result[c] = pickByBits(m_state.vf[fs][c], bc, false);
+         applyDest(vd, result, dest);
+         return;
+     }
+@@ -134,7 +147,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         return;
+     case 0x1D: // MAXi
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > i) ? vs[c] : i;
++            result[c] = pickByBits(m_state.vf[fs][c], m_state.i, true);
+         applyDest(vd, result, dest);
+         return;
+     case 0x1E: // MULi
+@@ -144,7 +157,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         return;
+     case 0x1F: // MINIi
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < i) ? vs[c] : i;
++            result[c] = pickByBits(m_state.vf[fs][c], m_state.i, false);
+         applyDest(vd, result, dest);
+         return;
+     case 0x20: // ADDq
+@@ -204,7 +217,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         return;
+     case 0x2B: // MAX
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
++            result[c] = pickByBits(m_state.vf[fs][c], m_state.vf[ft][c], true);
+         applyDest(vd, result, dest);
+         return;
+     case 0x2C: // SUB
+@@ -226,7 +239,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
+         return;
+     case 0x2F: // MINI
+         for (int c = 0; c < 4; c++)
+-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
++            result[c] = pickByBits(m_state.vf[fs][c], m_state.vf[ft][c], false);
+         applyDest(vd, result, dest);
+         return;
+ 
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
 index 563bcbd..986827c 100644
 --- a/ps2xRuntime/src/main.cpp
@@ -8892,10 +8996,41 @@ index 06208f9..021dd23 100644
              setRegU32(env.ctx, 4, kSdAddr);
              setRegU32(env.ctx, 5, kSid);
 diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
-index 418b051..6de4f0d 100644
+index 418b051..f6f83c8 100644
 --- a/ps2xTest/src/ps2_vu1_tests.cpp
 +++ b/ps2xTest/src/ps2_vu1_tests.cpp
-@@ -1086,13 +1086,13 @@ void register_ps2_vu1_tests()
+@@ -217,6 +217,30 @@ void register_ps2_vu1_tests()
+ {
+     MiniTest::Case("PS2VU1", [](TestCase &tc)
+     {
++        tc.Run("MAX and MINI compare bits and keep whole numbers", [](TestCase &t)
++        {
++            Vu1Fixture fx;
++            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
++
++            writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(0x2Bu, 0xFu, 1u, 1u, 3u)); // MAX vf3, vf1, vf1 (a copy)
++            writeVuInstructionPair(fx.code, 8u, 0u, makeVuUpper(0x2Bu, 0xFu, 2u, 1u, 4u)); // MAX vf4, vf1, vf2
++            writeVuInstructionPair(fx.code, 16u, 0u, makeVuUpper(0x2Fu, 0xFu, 2u, 1u, 5u)); // MINI vf5, vf1, vf2
++
++            const uint32_t a[4] = {0xF8u, 0x80000005u, 0x3F800000u, 0xFFFF8000u};
++            const uint32_t b[4] = {0x09u, 0x80000003u, 0xC0000000u, 0xC0000000u};
++            const uint32_t larger[4] = {0xF8u, 0x80000003u, 0x3F800000u, 0xC0000000u};
++            const uint32_t smaller[4] = {0x09u, 0x80000005u, 0xC0000000u, 0xFFFF8000u};
++            VU1Interpreter vu1;
++            std::memcpy(vu1.state().vf[1], a, sizeof(a));
++            std::memcpy(vu1.state().vf[2], b, sizeof(b));
++
++            vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 16u);
++
++            t.IsTrue(std::memcmp(vu1.state().vf[3], a, sizeof(a)) == 0, "MAX of a register with itself should copy it");
++            t.IsTrue(std::memcmp(vu1.state().vf[4], larger, sizeof(larger)) == 0, "MAX should compare as sign and magnitude");
++            t.IsTrue(std::memcmp(vu1.state().vf[5], smaller, sizeof(smaller)) == 0, "MINI should compare as sign and magnitude");
++        });
++
+         tc.Run("upper ADD applies the destination mask", [](TestCase &t)
+         {
+             Vu1Fixture fx;
+@@ -1086,13 +1110,13 @@ void register_ps2_vu1_tests()
                       "the flag-driven branch should arrive at its target");
          });
  
@@ -8911,7 +9046,7 @@ index 418b051..6de4f0d 100644
                  kVuUpperNop);
              writeVuInstructionPair(
                  fx.code, 8u, makeVuJr(1u),
-@@ -1108,19 +1108,19 @@ void register_ps2_vu1_tests()
+@@ -1108,19 +1132,19 @@ void register_ps2_vu1_tests()
                  kVuUpperNop);
  
              VU1Interpreter vu1;
