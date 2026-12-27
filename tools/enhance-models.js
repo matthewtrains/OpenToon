@@ -60,6 +60,33 @@ function round(list) {
     t.out = changed ? out : null; }
 }
 
+// Blades of grass on the ground beside the road: many close to it, fewer further away. They have the colour that the ground has there.
+const meadows = [{ model: /^m_sb_race_hub$/, ground: /sandtexture|sandedge/, road: /road/, high: 56, wide: 17 }];
+function grass(list, m) {
+  let seed = 7; const random = () => { seed = Math.imul(seed ^ seed >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; let h = Math.imul(seed ^ seed >>> 13, 0x297a2d39); return ((h ^ h >>> 16) >>> 0) / 4294967296; };
+  const CELL = 200, cells = new Map(), road = new Set(), at = v => Math.floor(v / CELL), flat = (f) => Math.abs(f.n[1]) > 0.9;
+  const cover = (map, f, add) => { const xs = f.c.map(p => p.pos[0]), zs = f.c.map(p => p.pos[2]); for (let x = at(Math.min(...xs)); x <= at(Math.max(...xs)); x++) for (let z = at(Math.min(...zs)); z <= at(Math.max(...zs)); z++) add(x + ',' + z, f); };
+  const inside = (f, x, z) => { let s = 0; for (let k = 0; k < 3; k++) { const a = f.c[k].pos, b = f.c[(k + 1) % 3].pos, v = (b[0] - a[0]) * (z - a[2]) - (b[2] - a[2]) * (x - a[0]); if (v > 0) s |= 1; if (v < 0) s |= 2; } return s < 3; };
+  const edge = (f, x, z) => { let best = 1e9; for (let k = 0; k < 3; k++) { const a = f.c[k].pos, b = f.c[(k + 1) % 3].pos, dx = b[0] - a[0], dz = b[2] - a[2], t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (z - a[2]) * dz) / (dx * dx + dz * dz || 1))); best = Math.min(best, Math.hypot(a[0] + dx * t - x, a[2] + dz * t - z)); } return best; };
+  // What lies on the ground, by place, and the parts of the road
+  const isGround = t => t.names.some(n => m.ground.test(n)), roads = []; for (const t of list) if (!isGround(t)) for (const f of t.faces) if (flat(f)) { cover(cells, f, (k, f) => (cells.get(k) || cells.set(k, []).get(k)).push(f)); if (t.names.some(n => m.road.test(n))) roads.push(f); }
+  const REACH = 1000, wide = new Map(); for (const f of roads) { const xs = f.c.map(p => p.pos[0]), zs = f.c.map(p => p.pos[2]); for (let x = at(Math.min(...xs) - REACH); x <= at(Math.max(...xs) + REACH); x++) for (let z = at(Math.min(...zs) - REACH); z <= at(Math.max(...zs) + REACH); z++) { const k = x + ',' + z; (wide.get(k) || wide.set(k, []).get(k)).push(f); } }
+  let count = 0; for (const t of list) { if (!isGround(t)) continue; const blades = [];
+    for (const f of t.faces) { if (!flat(f)) continue; const [a, b, c] = f.c, tries = f.area / 2 / 380; for (let i = 0; i < tries || random() < tries - i; i++) { if (i >= tries) break;
+        let u = random(), v = random(); if (u + v > 1) { u = 1 - u; v = 1 - v; } const put = k => a[k].map((q, z) => q + (b[k][z] - q) * u + (c[k][z] - q) * v), p = put('pos'), key = at(p[0]) + ',' + at(p[2]), near = wide.get(key); if (!near) continue;
+        let d = REACH; for (const r of near) if (Math.abs(r.c[0].pos[1] - p[1]) < 60) d = Math.min(d, edge(r, p[0], p[2])); if (d >= REACH || d < 4) continue; const share = d < 300 ? 1 : 0.06 + 0.94 * ((REACH - d) / (REACH - 300)) ** 2; if (random() > share) continue;
+        if ((cells.get(key) || []).some(r => r.c[0].pos[1] >= p[1] - 1 && r.c[0].pos[1] < p[1] + 40 && inside(r, p[0], p[2]))) continue;
+        const clump = 0.5 + 0.5 * Math.sin(p[0] * 0.021 + Math.sin(p[2] * 0.017) * 2) * Math.sin(p[2] * 0.024 + 1), high = m.high * (0.45 + 0.5 * random() + 0.4 * clump) * (d < 60 ? 0.55 + 0.45 * d / 60 : 1), way = random() * 6.283, lean = high * (0.12 + 0.42 * random()), bend = way + 1.2 + random(), w = m.wide * (0.7 + 0.6 * random()) * (share < 1 ? 1.35 : 1) / 2;
+        const x = Math.cos(way) * w, z = Math.sin(way) * w, uv = [random(), random()], warm = random(), tone = put('colour'), tint = k => tone.map((q, i) => i > 2 ? 128 : Math.min(255, q * k * (i > 1 ? 0.36 : i ? 0.80 : k < 1 ? 0.62 : 0.72 + 0.34 * warm))), light = 1.0 + 0.38 * random();
+        blades.push([[-x, -2, -z, 0.46 * light], [x, -2, z, 0.46 * light], [Math.cos(bend) * lean, high, Math.sin(bend) * lean, 1.50 * light]].map(([X, Y, Z, k], i) => ({ pos: [p[0] + X, p[1] + Y, p[2] + Z], uv: [uv[0] + i * 0.004, uv[1] + (i > 1 ? 0.02 : 0)], colour: tint(k), dir: [0, 127, 0, 0] })));
+        if (random() < 0.02) { // a flower: a disc with a light middle, twice, at right angles, so that it shows from everywhere
+          const kind = [[255, 175, 20], [255, 175, 20], [255, 95, 255], [255, 160, 255]][Math.floor(random() * 4)], r = 6 + 2.5 * random(), y = p[1] + high * 0.95, glow = Math.min(1, 0.35 + tone[1] / 128);
+          const disc = (across, r, colour, out) => [[0, 1], [-0.87, 0.5], [0.87, 0.5], [-0.87, -0.5], [0.87, -0.5], [0, -1]].map(([h, v]) => ({ pos: [p[0] + (across ? h * r : out), y + v * r, p[2] + (across ? out : h * r)], uv, colour: [...colour.map(q => q * glow), 128], dir: [0, 127, 0, 0] }));
+          for (const across of [false, true]) blades.push(disc(across, r, kind, 0), disc(across, r * 0.4, [255, 200, 200], 0.8), disc(across, r * 0.4, [255, 200, 200], -0.8)); } } }
+    if (blades.length) { t.blades = blades; count += blades.length; } }
+  return count;
+}
+
 // Triangles to strips, each as long as it gets
 function strips(list) {
   const id = new Map(), num = p => { const k = [...p.pos.map(v => Math.round(v * 8)), ...p.uv.map(v => Math.round(v * 4096)), ...p.colour.map(Math.round)].join(); let n = id.get(k); if (n === undefined) { n = id.size; id.set(k, n); points.push(p); } return n; }, points = [], tris = list.map(t => t.map(num)).filter(t => t[0] !== t[1] && t[1] !== t[2] && t[0] !== t[2]), sides = new Map(), used = new Array(tris.length).fill(false), out = [];
@@ -71,7 +98,8 @@ function strips(list) {
 }
 
 function encode(t) {
-  const groups = [[]]; let room = MOST; for (const s of strips(t.out).sort((a, b) => b.length - a.length)) { let g = groups.find(g => g.reduce((n, x) => n + x.length, 0) + s.length <= MOST); if (!g) groups.push(g = []); g.push(s); }
+  const groups = [[]]; let room = MOST; for (const s of strips(t.out || t.faces.map(f => f.c)).sort((a, b) => b.length - a.length)) { let g = groups.find(g => g.reduce((n, x) => n + x.length, 0) + s.length <= MOST); if (!g) groups.push(g = []); g.push(s); }
+  if (t.blades) { const place = new Map(); for (const b of t.blades) { const k = Math.floor(b[0].pos[0] / 500) + ',' + Math.floor(b[0].pos[2] / 500), l = place.get(k) || []; l.push(b); place.set(k, l); } for (const l of place.values()) for (let i = 0; i < l.length;) { const g = []; for (let n = 0; i < l.length && n + l[i].length <= MOST; i++) { g.push(l[i]); n += l[i].length; } groups.push(g); }; }
   const words = [], w = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); words.push(b); }; for (const c of t.other) w(c);
   for (const g of groups) { const p = g.flatMap(s => s.map((v, i) => ({ ...v, first: i < 2 }))), n = p.length; if (!n) continue; const head = Buffer.from(t.head); for (let k = 0; k < 3; k++) { head.writeFloatLE(Math.min(...p.map(v => v.pos[k])), k * 4); head.writeFloatLE(Math.max(...p.map(v => v.pos[k])), 16 + k * 4); } head.writeUInt32LE(n, 0x28); head.writeUInt32LE((head.readUInt32LE(0x30) & ~0x7fff | n) >>> 0, 0x30);
     w(0x01000404); w(0x6c040000 | t.base); words.push(head); w(0x01000104); w(0x64000000 | n << 16 | t.base + 4); const f = l => { const b = Buffer.alloc(l.length * 4); l.forEach((v, i) => b.writeFloatLE(v, i * 4)); words.push(b); }, c = l => words.push(Buffer.from(l.map(v => Math.round(v) & 255)));
@@ -81,9 +109,9 @@ function encode(t) {
 
 module.exports = { batches, round, encode };
 if (require.main === module) {
-  const [, , iso, out, pattern = '^m_sb_race_s1_r1$'] = process.argv, d = pictures(iso), base = d.all.find(f => /ALLPAKS/.test(f.name)).at, names = new Map(d.files.map(f => [f.id >>> 0, f.name])), seen = new Set(), found = [], want = new RegExp(pattern);
+  const [, , iso, out, pattern = '^m_sb_race'] = process.argv, d = pictures(iso), base = d.all.find(f => /ALLPAKS/.test(f.name)).at, names = new Map(d.files.map(f => [f.id >>> 0, f.name])), seen = new Set(), found = [], want = new RegExp(pattern);
   for (const pack of index(d.read, base, 2048)) for (const f of index(d.read, pack.at, 16)) { if (f.kind !== 1 || f.sub === 0 || !want.test(f.name) || seen.has(f.id + f.name)) continue; seen.add(f.id + f.name);
-    const b = d.read(f.at, f.size), list = batches(b, names); round(list); let before = 0, after = 0, n = 0; for (const t of list) if (t.out) { const e = encode(t); n++; before += t.points.length; after += e.points; found.push([b.subarray(t.at, t.end), e.bytes]); } console.log(`${f.name}: ${n} of ${list.length} batches, ${before} -> ${after} points`); }
+    const b = d.read(f.at, f.size), list = batches(b, names); round(list); const m = meadows.find(m => m.model.test(f.name)), blades = m ? grass(list, m) : 0; let before = 0, after = 0, n = 0; for (const t of list) if (t.out || t.blades) { const e = encode(t); n++; before += t.points.length; after += e.points; found.push([b.subarray(t.at, t.end), e.bytes]); } console.log(`${f.name}: ${n} of ${list.length} batches, ${before} -> ${after} points${blades ? `, ${blades} blades of grass` : ''}`); }
   // File: "OTMD", version, number; then for each its length, that of the replacement, and both
   const n = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; }; fs.writeFileSync(out, Buffer.concat([Buffer.from('OTMD'), n(1), n(found.length), ...found.flatMap(([a, b]) => [n(a.length), n(b.length), a, b])]));
 }

@@ -5,7 +5,7 @@ const fs = require('fs'), path = require('path'), { hash, uploaded, uploadedPale
 // What to draw, by the name of the texture on the disc
 const recipes = [
   { names: /^hotrod_(roadtexture|road_line|roadmarkings|roadlines|road_start|roadsideturns|roadsideturnstga)$/, base: [99, 105, 107], surface: asphalt, wet: damp },
-  { names: /^hotrod_sand(texture|edge)$/, base: [160, 194, 134], whole: grass }, // the pale ground beside the road, which the game tints green
+  { names: /^hotrod_sand(texture|edge)$/, base: [118, 160, 60], whole: grass }, // the pale ground beside the road, which the game tints green
   { names: /^hotrod_start_banner$/, scale: 32, shapes: 'banner' },
   { names: /^hud_(speedo|lapdial|timerbar|timerbar_extender|pipe1|pipe1_zeepickup|pipe1_bmovie|newneedle|bubble)$/, shapes: 'display' },
   { names: /^hotrod_greymetal_check$/, scale: 16, shapes: 'wall' },
