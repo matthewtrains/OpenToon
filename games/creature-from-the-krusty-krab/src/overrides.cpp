@@ -1,5 +1,6 @@
 // Creature from the Krusty Krab (SLUS-21391): places where the game needs a runtime handler instead of its own code.
 // Kept apart from the generated sources so a change here rebuilds one file.
+#include <cstdlib>
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -17,6 +18,10 @@ namespace
 
         // The engine's own log: its text went to the development kit.
         ps2_game_overrides::bindAddressHandler(runtime, 0x0043f858u, "printf");
+
+        // For test runs: the movie player does nothing, so every movie counts as finished at once.
+        if (std::getenv("PS2X_SKIP_MOVIES") != nullptr)
+            ps2_game_overrides::bindAddressHandler(runtime, 0x00436a40u, "ret0");
 
         // The streaming driver on the sound processor calls the game when a file has arrived. The game's own request
         // loop answers; only the packet for the answer comes from the runtime.

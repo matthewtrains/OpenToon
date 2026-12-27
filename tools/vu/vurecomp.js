@@ -107,9 +107,12 @@ function decodeLower(l) {
     case 0x3d: return S({ kind: 'mfir', viRead: [d.is], write: [d.vt, d.dest] });
     case 0x3e: return S({ kind: 'ilwr', viRead: [d.is], viWrite: d.it, viLat: 4 });
     case 0x3f: return S({ kind: 'iswr', viRead: [d.is, d.it] });
+    case 0x64: return S({ kind: 'mfp', write: [d.vt, d.dest] });
+    case 0x70: case 0x71: case 0x72: case 0x73: return S({ kind: 'efu', efu: [11, 18, 18, 24][g & 3], fn: ['vuEsadd', 'vuErsadd', 'vuEleng', 'vuErleng'][g & 3], reads: [[d.vs, 14]] });
+    case 0x7b: return S({ kind: 'waitp' });
     case 0x68: case 0x69: return S({ kind: g === 0x68 ? 'xtop' : 'xitop', viWrite: d.it });
     case 0x6c: return S({ kind: 'xgkick', viRead: [d.is] });
-    default: throw new Unsupported('lower ' + hex(l)); // the EFU, R register and status flags have not been needed yet
+    default: throw new Unsupported('lower ' + hex(l)); // the rest of the EFU, the R register and status flags have not been needed yet
   }
 }
 
@@ -130,6 +133,7 @@ function linkConstants(code) {
 // Programs start at the beginning, and behind code that ends or jumps away where no branch leads.
 function likelyEntries(code) {
   const { image, start, end } = code, targets = new Set(), after = [start];
+  if ([0x800006bd, 0x800006bc].includes((image.readUInt32LE(start) & 0xfe0007ff) >>> 0)) after.push(start + 8); // a caller that has the buffer address skips the XTOP or XITOP
   for (let pc = start; pc < end; pc += 8) {
     const l = image.readUInt32LE(pc), u = image.readUInt32LE(pc + 4), op = u >>> 31 ? -1 : l >>> 25;
     if (op >= 0x20 && op <= 0x2f && op !== 0x24 && op !== 0x25) targets.add((pc + 8 + (((l & 0x7ff) << 21) >> 21) * 8) & 0x3fff);
@@ -145,7 +149,7 @@ class Program {
     this.pairs = new Map(); this.leaders = new Set([entry]); this.links = new Map(); this.blocks = new Map(); this.order = [];
     this.scan();
     if (trial) return;
-    const empty = { vf: {}, vi: {}, acc: {}, mac: [], clip: [], q: 0, delay: 0, last: 0 };
+    const empty = { vf: {}, vi: {}, acc: {}, mac: [], p: [], clip: [], q: 0, delay: 0, last: 0 };
     const queue = [this.block(entry, empty)];
     while (queue.length) {
       const b = queue.pop();
@@ -208,13 +212,14 @@ class Program {
     const st = b.state, known = b.known ? Uint8Array.from(b.known) : new Uint8Array(33); known[0] = 15;
     const vfReady = Object.assign({}, st.vf), viReady = Object.assign({}, st.vi), accReady = Object.assign({}, st.acc); // absolute, block starts at 0
     let mac = 'mac', macQ = st.mac.map(r => [r, 'mp' + r]), clip = 'clip', clipQ = st.clip.map(r => [r, 'cp' + r]), clipWork = 'clipw';
-    let q = 'Q', qp = st.q ? [st.q, 'Qp'] : null, last = st.last, delay = st.delay ? [st.delay, 'viold'] : null, imm = 'I';
+    let P = 'P', pQ = st.p.map((r, i) => [r, 'Pp' + i]); let q = 'Q', qp = st.q ? [st.q, 'Qp'] : null, last = st.last, delay = st.delay ? [st.delay, 'viold'] : null, imm = 'I';
     let t = 0, tmp = 0, cond = null, branch = null; const emit = s => out && out.push('    ' + s);
     const next = []; const norm = (e, r, lanes) => (known[r] & lanes) === lanes ? e : `vuN(${e})`;
     const commit = () => {
       while (macQ.length && macQ[0][0] <= t) mac = macQ.shift()[1];
       while (clipQ.length && clipQ[0][0] <= t) clip = clipQ.shift()[1];
       if (qp && qp[0] <= t) { q = qp[1]; qp = null; }
+      while (pQ.length && pQ[0][0] <= t) P = pQ.shift()[1];
     };
     const finish = () => { // moves what is in flight into the variables the next block expects
       const moves = [], rel = (o, keep) => { const r = {}; for (const k of Object.keys(o).sort()) if (o[k] > t && keep) r[k] = o[k] - t; return r; };
@@ -222,11 +227,11 @@ class Program {
       const set = (v, e) => { if (v !== e) moves.push([v, e]); };
       set('mac', mac); for (const [r, n] of macQ) set('mp' + (r - t), n);
       set('clip', clip); for (const [r, n] of clipQ) set('cp' + (r - t), n); set('clipw', clipWork);
-      set('Q', q); if (qp) set('Qp', qp[1]); if (delay) set('viold', delay[1]); set('I', imm);
+      set('Q', q); if (qp) set('Qp', qp[1]); set('P', P); pQ.forEach(([, n], i) => set('Pp' + i, n)); if (delay) set('viold', delay[1]); set('I', imm);
       if (moves.length === 1) emit(`${moves[0][0]} = ${moves[0][1]};`);
       else if (moves.length) emit('{ ' + moves.map(([v, e], i) => `const auto s${i} = ${e}; `).join('') + moves.map(([v], i) => `${v} = s${i};`).join(' ') + ' }');
       if (t) emit(`cyc += ${t};`);
-      return { vf: rel(vfReady, 1), vi: rel(viReady, 1), acc: rel(accReady, 1), mac: macQ.map(m => m[0] - t), clip: clipQ.map(m => m[0] - t), q: qp ? qp[0] - t : 0, delay: delay ? delay[0] : 0, last: Math.max(0, last - t) };
+      return { vf: rel(vfReady, 1), vi: rel(viReady, 1), acc: rel(accReady, 1), mac: macQ.map(m => m[0] - t), p: pQ.map(m => m[0] - t), clip: clipQ.map(m => m[0] - t), q: qp ? qp[0] - t : 0, delay: delay ? delay[0] : 0, last: Math.max(0, last - t) };
     };
     let ending = false;
     for (let pc = b.pc; ; pc += 8) {
@@ -237,6 +242,8 @@ class Program {
       for (const r of l.viRead) t = Math.max(t, viReady[r] || 0);
       for (const c of lanesOf(u.accRead)) t = Math.max(t, accReady[c] || 0);
       if ((l.fdiv || l.kind === 'waitq') && qp) t = Math.max(t, qp[0]);
+      if (l.kind === 'efu' && pQ.length) t = Math.max(t, pQ[pQ.length - 1][0] - 1); // the next one may start a cycle before the result
+      if (l.kind === 'waitp' && pQ.length) t = Math.max(t, pQ[pQ.length - 1][0]);
       commit();
       emit(`// ${hex(pc, 4)}: ${hex(u.raw >>> 0, 8)} ${hex(p.i ? p.imm : l.raw, 8)}  ${u.kind} | ${p.i ? 'loi' : l.kind}`);
       if (l.kind === 'xgkick') emit(`cyc += k.waitKick(cyc + ${t});`);
@@ -261,7 +268,7 @@ class Program {
       const addr = (r, o) => `((static_cast<uint32_t>(${r ? 'vi' + r : '0'}${o ? ` + ${o}` : ''}) & 0x3FFu) * 16u)`, vi = r => r ? 'vi' + r : '0';
       const branchVi = r => delay && delay[0] === r && r ? delay[1] : vi(r);
       const store = (a, v, m) => emit(m === 15 ? `vuStore(k.data + ${a}, ${v});` : m ? `vuStore<${blendMask(m)}>(k.data + ${a}, ${v});` : '');
-      const linkValue = ((pc + 16) / 8) | 0;
+      const linkValue = `static_cast<int32_t>(((k.base + 0x${hex(pc + 16)}u) & 0x3FFFu) / 8u)`; // a module can lie anywhere
       switch (l.kind) {
         case 'lq': lowerValue = `vuLoad(k.data + ${addr(l.is, l.imm)})`; break;
         case 'lqi': lowerValue = `vuLoad(k.data + ${addr(l.is, 0)})`; viNew = `static_cast<int16_t>(${vi(l.is)} + 1)`; break;
@@ -280,6 +287,8 @@ class Program {
         case 'move': lowerValue = `vf${l.vs}`; lowerKnown = known[l.vs] & l.dest; break;
         case 'mr32': lowerValue = `_mm_shuffle_ps(vf${l.vs}, vf${l.vs}, _MM_SHUFFLE(0, 3, 2, 1))`; break;
         case 'mtir': viNew = `static_cast<int16_t>(_mm_extract_epi16(_mm_castps_si128(vf${l.vs}), ${l.fsf * 2}))`; break;
+        case 'mfp': lowerValue = `_mm_set1_ps(${P})`; lowerKnown = l.dest; break;
+        case 'efu': emit(`const float p${id} = ${l.fn}(vf${l.vs});`); break;
         case 'mfir': lowerValue = `_mm_castsi128_ps(_mm_set1_epi32(static_cast<int16_t>(${vi(l.is)})))`; break;
         case 'xtop': viNew = 'static_cast<int32_t>(k.state.top & 0x3FFu)'; break;
         case 'xitop': viNew = 'static_cast<int32_t>(k.state.itop & 0x3FFu)'; break;
@@ -289,8 +298,8 @@ class Program {
         case 'rsqrt': emit(`const float q${id} = vuRsqrt(vuLane<${l.fsf}>(vf${l.vs}), vuLane<${l.ftf}>(vf${l.vt}));`); break;
         case 'ib': emit(`const bool taken = static_cast<int16_t>(${branchVi(l.is)}) ${l.cmp} static_cast<int16_t>(${branchVi(l.it)});`); break;
         case 'ibz': emit(`const bool taken = static_cast<int16_t>(${branchVi(l.is)}) ${l.cmp} 0;`); break;
-        case 'jr': case 'jalr': emit(`const uint32_t target = (static_cast<uint32_t>(static_cast<uint16_t>(${branchVi(l.is)})) * 8u) & 0x3FFFu;`); if (l.kind === 'jalr') viNew = String(linkValue); break;
-        case 'bal': viNew = String(linkValue); break;
+        case 'jr': case 'jalr': emit(`const uint32_t target = (static_cast<uint32_t>(static_cast<uint16_t>(${vi(l.is)})) * 8u) & 0x3FFFu;`); if (l.kind === 'jalr') viNew = linkValue; break;
+        case 'bal': viNew = linkValue; break;
       }
       delay = null;
       // writes
@@ -306,20 +315,21 @@ class Program {
       if (u.fmac && u.dest) { emit(`const uint32_t m${id} = vuMac(u${id}, ${u.dest}u);`); macQ.push([t + 4, `m${id}`]); last = Math.max(last, t + 4); }
       if (newClip) { clipWork = newClip; clipQ.push([t + 4, newClip]); last = Math.max(last, t + 4); }
       if (l.fdiv) { qp = [t + l.fdiv, `q${id}`]; last = Math.max(last, t + l.fdiv); }
+      if (l.efu) { pQ.push([t + l.efu, `p${id}`]); last = Math.max(last, t + l.efu); }
       if (p.i) imm = `vuBits(0x${hex((p.imm & 0x7f800000) === 0 ? (p.imm & 0x80000000) >>> 0 : (p.imm & 0x7f800000) === 0x7f800000 ? (p.imm & 0x80000000 | 0x7f7fffff) >>> 0 : p.imm)}u)`;
       if (/^s(q|w)|^is|^sq/.test(l.kind)) last = Math.max(last, t + 1);
       t++;
       if (ending) { // the pair after the end bit; everything in flight completes
         emit(`cyc += ${t};`); emit(`k.finish(cyc, ${Math.max(0, last - t)});`);
         const lastOf = (c, Q) => Q.length ? Q[Q.length - 1][1] : c;
-        emit(`mac = ${lastOf(mac, macQ)}; clip = ${lastOf(clip, clipQ)}; Q = ${qp ? qp[1] : q}; I = ${imm}; pc = 0x${hex(pc + 8)}u; goto done;`); break;
+        emit(`mac = ${lastOf(mac, macQ)}; clip = ${lastOf(clip, clipQ)}; Q = ${qp ? qp[1] : q}; P = ${lastOf(P, pQ)}; I = ${imm}; pc = (k.base + 0x${hex(pc + 8)}u) & 0x3FFFu; goto done;`); break;
       }
       if (branch) {
-        const s = finish(), to = pc2 => { const n = this.block(pc2, s); next.push(n); return pc2 <= pc ? `{ if (cyc >= k.budgetEnd) { pc = 0x${hex(pc2)}u; goto leave; } goto B${n.id}; }` : `goto B${n.id};`; };
+        const s = finish(), landed = (s.mac.length ? `mac = mp${s.mac[s.mac.length - 1]}; ` : '') + (s.q ? 'Q = Qp; ' : '') + (s.p.length ? `P = Pp${s.p.length - 1}; ` : ''), to = pc2 => { const n = this.block(pc2, s); next.push(n); return pc2 <= pc ? `{ if (cyc >= k.budgetEnd) { ${landed}pc = (k.base + 0x${hex(pc2)}u) & 0x3FFFu; goto leave; } goto B${n.id}; }` : `goto B${n.id};`; };
         const k = branch.l.kind;
         if (k === 'ib' || k === 'ibz') { emit(`if (taken) ${to(this.targets(branch)[0])}`); emit(to(branch.pc + 16)); }
         else if (k === 'b' || k === 'bal') emit(to(this.targets(branch)[0]));
-        else { for (const x of this.targets(branch)) emit(`if (target == 0x${hex(x)}u) ${to(x)}`); emit('pc = target; goto leave;'); }
+        else { for (const x of this.targets(branch)) emit(`if (target == ((k.base + 0x${hex(x)}u) & 0x3FFFu)) ${to(x)}`); emit(`${landed}pc = target; goto leave;`); }
         break;
       }
       if (l.branch) branch = p;
@@ -335,41 +345,51 @@ class Program {
     for (const r of v(32)) L.push(r ? `    __m128 vf${r} = _mm_loadu_ps(s.vf[${r}]);` : '    const __m128 vf0 = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);');
     L.push('    __m128 acc = vuN(_mm_loadu_ps(s.acc));');
     L.push('    int32_t ' + v(16).slice(1).map(r => `vi${r} = s.vi[${r}]`).join(', ') + ', viold = 0;');
-    L.push('    float Q = vuNormal(s.q), Qp = 0.0f, I = vuNormal(s.i);');
+    L.push('    float Q = vuNormal(s.q), Qp = 0.0f, I = vuNormal(s.i), P = vuNormal(s.p), Pp0 = 0.0f, Pp1 = 0.0f;');
     L.push('    uint32_t mac = s.mac, mp1 = 0, mp2 = 0, mp3 = 0, mp4 = 0, clip = s.clip, clipw = s.clip, cp1 = 0, cp2 = 0, cp3 = 0, cp4 = 0, pc = 0, rest = 0;');
-    L.push('    uint64_t cyc = k.cycle;', '    (void)vf0; (void)Qp; (void)viold; (void)mp1; (void)mp2; (void)mp3; (void)mp4; (void)cp1; (void)cp2; (void)cp3; (void)cp4;', '    goto B0;');
+    L.push('    uint64_t cyc = k.cycle;', '    (void)vf0; (void)Qp; (void)Pp0; (void)Pp1; (void)viold; (void)mp1; (void)mp2; (void)mp3; (void)mp4; (void)cp1; (void)cp2; (void)cp3; (void)cp4;', '    goto B0;');
     for (const b of this.order) { const out = []; this.walk(b, out); L.push(`B${b.id}: // ${hex(b.pc, 4)}`, '{', ...out, '}'); }
-    L.push('leave: // carry on in the interpreter', '    rest = 1;', '    goto done;', 'done:');
+    L.push('leave: // carry on in another module or in the interpreter', '    rest = 1;', '    goto done;', 'done:');
     for (const r of v(32).slice(1)) L.push(`    _mm_storeu_ps(s.vf[${r}], vf${r});`);
-    L.push('    _mm_storeu_ps(s.acc, acc);', ...v(16).slice(1).map(r => `    s.vi[${r}] = vi${r};`), '    s.q = Q; s.i = I; s.mac = mac; s.clip = rest ? clipw : clip; s.pc = pc; k.cycle = cyc;', '    return rest;', '}');
+    L.push('    _mm_storeu_ps(s.acc, acc);', ...v(16).slice(1).map(r => `    s.vi[${r}] = vi${r};`), '    s.q = Q; s.p = P; s.i = I; s.mac = mac; s.clip = rest ? clipw : clip; s.pc = pc; k.cycle = cyc;', '    return rest;', '}');
     return L.join('\n');
   }
 }
 
-const out = ['// Generated by tools/vu/vurecomp.js from the VU1 microprograms in the game\'s executable. Do not edit.', '#include "runtime/vu1_native_ops.h"', '', 'namespace', '{'];
-const table = []; const codes = new Map(); let failed = 0;
+// Several files of about the same size, so that they compile side by side.
+const parts = 6, files = Array.from({ length: parts }, () => ({ code: [], table: [], size: 0 }));
+let table = 0; const codes = new Map(); let failed = 0;
 for (const line of fs.readFileSync(listPath, 'utf8').split(/\r?\n/)) {
   const words = line.replace(/#.*/, '').trim().split(/\s+/).filter(Boolean);
   if (!words.length) continue;
   const base = parseInt(words[0], 16), code = uploadAt(base);
   code.links = linkConstants(code);
   const listed = words.slice(1).filter(w => w !== 'auto').map(w => parseInt(w, 16)), extra = words.includes('auto') ? likelyEntries(code) : [];
-  for (const entry of new Set([...listed, ...extra])) {
+  const entries = new Set([...listed, ...extra]);
+  for (const entry of entries) { // grows: a call into another module comes back behind the call
     const name = `vu1_${hex(base)}_${hex(entry, 4)}`;
     try {
       const p = new Program(code, entry, name);
+      for (const q of p.pairs.values()) if (q.l.kind === 'jalr') entries.add(q.pc + 16);
       const pcs = [...p.pairs.keys()].sort((a, b) => a - b), ranges = [];
       for (const pc of pcs) { const r = ranges[ranges.length - 1]; if (r && pc - r[1] <= 32) r[1] = pc + 8; else ranges.push([pc, pc + 8]); }
       for (const r of ranges) r[1] = Math.min(r[1], code.end);
-      out.push('', p.source());
+      const file = files.reduce((a, b) => b.size < a.size ? b : a), out = file.code, text = p.source();
+      file.size += text.length; out.push('', text);
       const body = ranges.map(([a, b]) => { const w = []; for (let i = a; i < b; i += 4) w.push('0x' + hex(code.image.readUInt32LE(i)) + 'u'); return `const uint32_t ${name}_code_${hex(a)}[] = {${w.join(',')}};`; });
       out.push(...body, `const VU1NativeRange ${name}_ranges[] = {${ranges.map(([a, b]) => `{0x${hex(a)}u, ${b - a}u, ${name}_code_${hex(a)}}`).join(', ')}};`);
-      table.push(`    {0x${hex(entry)}u, ${ranges.length}u, ${name}_ranges, ${name}, "${name}"},`);
+      table++; file.table.push(`    {0x${hex(entry)}u, ${ranges.length}u, ${name}_ranges, ${name}, "${name}"},`);
       console.log(name, 'pairs', p.pairs.size, 'blocks', p.order.length);
     } catch (e) { if (!(e instanceof Unsupported)) throw e; if (listed.includes(entry)) failed++; console.log(name, listed.includes(entry) ? 'stays interpreted:' : 'is not an entry point:', e.message); }
   }
 }
-out.push('', 'const VU1NativeProgram kPrograms[] = {', ...table, '};', 'const bool kRegistered = registerVu1NativePrograms(kPrograms, sizeof(kPrograms) / sizeof(kPrograms[0]));', '}');
-const text = out.join('\n') + '\n';
-if (!fs.existsSync(outPath) || fs.readFileSync(outPath, 'utf8') !== text) fs.writeFileSync(outPath, text); // keep the time stamp when nothing changed
-console.log(table.length, 'programs translated,', failed, 'left to the interpreter,', (text.length / 1e6).toFixed(1), 'MB');
+let size = 0;
+files.forEach((file, i) => {
+  const text = ['// Generated by tools/vu/vurecomp.js from the VU1 microprograms in the game\'s executable. Do not edit.',
+    ...(file.table.length ? ['#include "runtime/vu1_native_ops.h"', '', 'namespace', '{', ...file.code, '', `const VU1NativeProgram kPrograms${i + 1}[] = {`, ...file.table, '};',
+      `const bool kRegistered${i + 1} = registerVu1NativePrograms(kPrograms${i + 1}, sizeof(kPrograms${i + 1}) / sizeof(kPrograms${i + 1}[0]));`, '}'] : [])].join('\n') + '\n';
+  const target = i ? outPath.replace(/\.cpp$/, `_${i + 1}.cpp`) : outPath;
+  if (!fs.existsSync(target) || fs.readFileSync(target, 'utf8') !== text) fs.writeFileSync(target, text); // keep the time stamp when nothing changed
+  size += text.length;
+});
+console.log(table, 'programs translated,', failed, 'left to the interpreter,', (size / 1e6).toFixed(1), 'MB');
