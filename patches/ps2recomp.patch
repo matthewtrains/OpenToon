@@ -1793,16 +1793,16 @@ index 0000000..2cb4b4f
 +#endif
 diff --git a/ps2xRuntime/include/runtime/host_models.h b/ps2xRuntime/include/runtime/host_models.h
 new file mode 100644
-index 0000000..f83a7bd
+index 0000000..df24970
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/host_models.h
 @@ -0,0 +1,6 @@
 +#pragma once
 +#include <cstdint>
-+#include <vector>
++#include <functional>
 +
-+// Puts the rounder models of the Enhanced preset into a list for the vector unit. False: there are none in it, and out is unused.
-+bool enhanceModels(const uint8_t *data, uint32_t size, std::vector<uint8_t> &out);
++// Hands a list for the vector unit to `show`, whole, or in pieces with the rounder models of the Enhanced preset between them.
++void enhanceModels(const uint8_t *data, uint32_t size, const std::function<void(const uint8_t *, uint32_t)> &show);
 diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
 new file mode 100644
 index 0000000..08c5386
@@ -4859,6 +4859,20 @@ index 0000000..2f08e90
 +    return nullptr;
 +}
 +#endif
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+index c0507c7..d59b460 100644
+--- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+@@ -28,8 +28,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
+     pkt.pathId = pathId;
+     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
+     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
+-    pkt.data.resize(sizeBytes);
+-    std::memcpy(pkt.data.data(), data, sizeBytes);
++    pkt.data.assign(data, data + sizeBytes);
+     m_queue.push_back(std::move(pkt));
+ }
+ 
 diff --git a/ps2xRuntime/src/lib/host_boot_logo.cpp b/ps2xRuntime/src/lib/host_boot_logo.cpp
 new file mode 100644
 index 0000000..9dc6e4f
@@ -5004,10 +5018,10 @@ index 0000000..9dc6e4f
 +}
 diff --git a/ps2xRuntime/src/lib/host_models.cpp b/ps2xRuntime/src/lib/host_models.cpp
 new file mode 100644
-index 0000000..60b7121
+index 0000000..79bb6f4
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/host_models.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,103 @@
 +// The rounder models of the Enhanced preset. The file "enhanced.models", next to the texture packs, holds batches of points as they go to
 +// the vector unit, each with the batches that take its place. tools/enhance-models.js makes it.
 +#include "runtime/host_models.h"
@@ -5082,13 +5096,12 @@ index 0000000..60b7121
 +    }
 +}
 +
-+bool enhanceModels(const uint8_t *data, uint32_t size, std::vector<uint8_t> &out)
++void enhanceModels(const uint8_t *data, uint32_t size, const std::function<void(const uint8_t *, uint32_t)> &show)
 +{
 +    if (!hostSettings().enhanced || size < kHead || models().list.empty())
-+        return false;
++        return show(data, size);
 +    const Models &all = models();
 +    uint32_t done = 0;
-+    out.clear();
 +    for (uint32_t at = 0; at + kHead <= size; at += 4)
 +    {
 +        uint32_t command;
@@ -5101,19 +5114,16 @@ index 0000000..60b7121
 +            const Model &m = it->second;
 +            if (m.fromSize > size - at || std::memcmp(m.from, data + at, m.fromSize) != 0)
 +                continue;
-+            out.insert(out.end(), data + done, data + at);
-+            out.insert(out.end(), m.to, m.to + m.toSize);
++            if (at > done)
++                show(data + done, at - done);
++            show(m.to, m.toSize);
 +            done = at + m.fromSize;
-+            while ((out.size() ^ done) & 15u) // what follows keeps its place within 16 bytes; zeros do nothing
-+                out.push_back(0);
 +            at = done - 4;
 +            break;
 +        }
 +    }
-+    if (done == 0)
-+        return false;
-+    out.insert(out.end(), data + done, data + size);
-+    return true;
++    if (size > done)
++        show(data + done, size - done);
 +}
 diff --git a/ps2xRuntime/src/lib/host_settings.cpp b/ps2xRuntime/src/lib/host_settings.cpp
 new file mode 100644
@@ -5587,7 +5597,7 @@ index 238edd3..1f0252e 100644
  
  void Ps2Ipu::commandVdec()
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index eeb72bc..877dca0 100644
+index eeb72bc..fb52b50 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,11 +2,15 @@
@@ -5840,7 +5850,29 @@ index eeb72bc..877dca0 100644
      return causes;
  }
  
-@@ -2309,6 +2368,75 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+@@ -2292,23 +2351,103 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+ 
+     auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
+     {
++        if (m_gifArbiter && drainImmediately && m_gifArbiter->processNow(packetData, packetSize))
++            return;
+         if (m_gifArbiter)
+             m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
+         else if (m_gifPacketCallback)
+             m_gifPacketCallback(packetData, packetSize);
+     };
+ 
+-    for (const auto &packet : m_path3MaskedFifo)
++    // Drawing a packet can bring new ones into the queue, so it is taken out as a whole first.
++    const std::vector<std::vector<uint8_t>> packets = std::exchange(m_path3MaskedFifo, {});
++    for (const auto &packet : packets)
+     {
+         if (packet.size() >= 16u)
+             emit(packet.data(), static_cast<uint32_t>(packet.size()));
+     }
+-    m_path3MaskedFifo.clear();
+ 
+     if (m_gifArbiter && drainImmediately)
          m_gifArbiter->drain();
  }
  
@@ -5886,8 +5918,9 @@ index eeb72bc..877dca0 100644
 +    // Sort the queue into one piece for each packet. The pieces stay that way, so this copies the data only once.
 +    if (packetSize(m_path3MaskedFifo.front(), 0u) != m_path3MaskedFifo.front().size())
 +    {
-+        std::vector<uint8_t> all = m_path3MaskedFifo.front();
-+        for (size_t i = 1u; i < m_path3MaskedFifo.size(); ++i)
++        static thread_local std::vector<uint8_t> all; // large and needed in every frame, so it is kept
++        all.clear();
++        for (size_t i = 0u; i < m_path3MaskedFifo.size(); ++i)
 +            all.insert(all.end(), m_path3MaskedFifo[i].begin(), m_path3MaskedFifo[i].end());
 +        if (packetSize(all, 0u) == 0u) // still in the middle of a packet: nothing to hold back
 +        {
@@ -5906,17 +5939,24 @@ index eeb72bc..877dca0 100644
 +    }
 +
 +    tracePath3("release", static_cast<uint32_t>(m_path3MaskedFifo.front().size()), m_path3MaskedFifo.size());
-+    std::vector<std::vector<uint8_t>> rest(std::make_move_iterator(m_path3MaskedFifo.begin() + 1),
-+                                           std::make_move_iterator(m_path3MaskedFifo.end()));
-+    m_path3MaskedFifo.resize(1u);
-+    flushMaskedPath3Packets();
-+    m_path3MaskedFifo = std::move(rest);
++    const std::vector<uint8_t> first = std::move(m_path3MaskedFifo.front());
++    m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
++    if (first.size() < 16u)
++        return;
++    const uint32_t size = static_cast<uint32_t>(first.size());
++    if (m_gifArbiter && !m_gifArbiter->processNow(first.data(), size))
++    {
++        m_gifArbiter->submit(GifPathId::Path3, first.data(), size, false);
++        m_gifArbiter->drain();
++    }
++    else if (!m_gifArbiter && m_gifPacketCallback)
++        m_gifPacketCallback(first.data(), size);
 +}
 +
  void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
  {
      if (!data || sizeBytes < 16)
-@@ -2316,6 +2444,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -2316,6 +2455,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
  
      if (pathId == GifPathId::Path3)
      {
@@ -5924,7 +5964,7 @@ index eeb72bc..877dca0 100644
          if (m_path3Masked)
          {
              m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
-@@ -2324,6 +2453,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -2324,6 +2464,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
          flushMaskedPath3Packets(false);
      }
  
@@ -5933,7 +5973,7 @@ index eeb72bc..877dca0 100644
      if (m_gifArbiter)
          m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
      else if (m_gifPacketCallback)
-@@ -2656,6 +2787,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2656,6 +2798,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
      uint32_t timerOffset = 0u;
      if (decodeEeTimerRegister(address, timerIndex, timerOffset))
      {
@@ -5941,7 +5981,7 @@ index eeb72bc..877dca0 100644
          const EeTimer &timer = m_eeTimers[timerIndex];
          switch (timerOffset)
          {
-@@ -2701,6 +2833,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2701,6 +2844,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          serviceIpuDma();
      }
  
@@ -5950,7 +5990,7 @@ index eeb72bc..877dca0 100644
      if (address == 0x10003020u) // GIF_STAT
      {
          uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -2837,6 +2971,7 @@ void PS2Memory::markModified(uint32_t address, uint32_t size)
+@@ -2837,6 +2982,7 @@ void PS2Memory::markModified(uint32_t address, uint32_t size)
  
          uint32_t overlapStart = static_cast<uint32_t>(std::max<uint64_t>(address, regionStart));
          uint32_t overlapEnd = static_cast<uint32_t>(std::min<uint64_t>(writeEnd, regionEnd));
@@ -5958,7 +5998,7 @@ index eeb72bc..877dca0 100644
  
          for (uint32_t addr = overlapStart; addr < overlapEnd; addr += 4)
          {
-@@ -2844,7 +2979,6 @@ void PS2Memory::markModified(uint32_t address, uint32_t size)
+@@ -2844,7 +2990,6 @@ void PS2Memory::markModified(uint32_t address, uint32_t size)
              if (bitIndex < region.modified.size())
              {
                  region.modified[bitIndex] = true;
@@ -6258,10 +6298,10 @@ index 8590f14..ac6666c 100644
  }
 diff --git a/ps2xRuntime/src/lib/ps2_profiler.cpp b/ps2xRuntime/src/lib/ps2_profiler.cpp
 new file mode 100644
-index 0000000..6484d47
+index 0000000..c209448
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_profiler.cpp
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,234 @@
 +#include "runtime/ps2_profiler.h"
 +
 +#if defined(_WIN32) && defined(_M_X64)
@@ -6390,6 +6430,13 @@ index 0000000..6484d47
 +                    ++total.self;
 +                if (seen.insert(entry->second).second)
 +                    ++total.inclusive;
++                // Copying, clearing and system calls say little without the function that asks for them.
++                if (i == 1)
++                {
++                    const std::string &leaf = names[all[cursor]];
++                    if (leaf.starts_with("mem") || leaf.starts_with("Rtl") || leaf.starts_with("Nt") || leaf.starts_with("Zw") || leaf.starts_with("_"))
++                        ++totals[leaf + " < " + entry->second].self;
++                }
 +            }
 +            cursor += static_cast<size_t>(count);
 +        }
@@ -7433,7 +7480,7 @@ index aff25e6..f3960df 100644
      if (!result.directory)
      {
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index a3280a8..9850538 100644
+index a3280a8..09f510c 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 @@ -1,5 +1,6 @@
@@ -7481,22 +7528,18 @@ index a3280a8..9850538 100644
      uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
      {
          if (!data || sizeBytes < 16u)
-@@ -304,6 +336,23 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -304,6 +336,19 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
      if (sizeBytes == 0u)
          return;
  
-+    // The buffer is large and needed in every frame, so it is kept. A list can start while another one is being worked on: that gets its own.
-+    static thread_local std::vector<uint8_t> spare;
-+    std::vector<uint8_t> enhanced = std::move(spare);
-+    spare = {};
-+    if (enhanceModels(data, sizeBytes, enhanced))
++    enhanceModels(data, sizeBytes, [this](const uint8_t *piece, uint32_t pieceBytes)
++                  { processVIF1List(piece, pieceBytes); });
++
++    if (m_path3ReleasePending)
 +    {
-+        processVIF1List(enhanced.data(), static_cast<uint32_t>(enhanced.size()));
-+        spare = std::move(enhanced);
-+        return;
++        m_path3ReleasePending = false;
++        flushMaskedPath3Packets();
 +    }
-+    spare = std::move(enhanced);
-+    processVIF1List(data, sizeBytes);
 +}
 +
 +void PS2Memory::processVIF1List(const uint8_t *data, uint32_t sizeBytes)
@@ -7505,7 +7548,7 @@ index a3280a8..9850538 100644
      uint32_t pos = 0;
  
      while (pos + 4 <= sizeBytes)
-@@ -350,6 +399,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -350,6 +395,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          if (irq)
              vif1_regs.stat |= (1u << 11); // INT
  
@@ -7522,7 +7565,7 @@ index a3280a8..9850538 100644
          if (opcode == VIF_NOP)
          {
              continue;
-@@ -388,10 +447,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -388,10 +443,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          else if (opcode == VIF_MSKPATH3)
          {
              // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
@@ -7541,7 +7584,7 @@ index a3280a8..9850538 100644
              continue;
          }
          else if (opcode == VIF_MARK)
-@@ -575,6 +641,27 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -575,6 +637,27 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
                  const uint8_t *srcBase = data + pos;
@@ -7569,7 +7612,7 @@ index a3280a8..9850538 100644
                  uint32_t srcIndex = 0u;
                  for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                  {
-@@ -697,13 +784,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -697,13 +780,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                      }
                      else if (vl == 3u && vn == 3u)
                      {
@@ -7588,17 +7631,6 @@ index a3280a8..9850538 100644
                      }
                      else
                      {
-@@ -780,4 +867,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
-             continue;
-         }
-     }
-+
-+    if (m_path3ReleasePending)
-+    {
-+        m_path3ReleasePending = false;
-+        flushMaskedPath3Packets();
-+    }
- }
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 index 67d8544..2188b02 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp

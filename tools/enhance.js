@@ -9,6 +9,7 @@ const recipes = [
   { names: /^hotrod_start_banner$/, scale: 32, shapes: 'banner' },
   { names: /^hud_(speedo|lapdial|timerbar|timerbar_extender|pipe1|pipe1_zeepickup|pipe1_bmovie|newneedle|bubble)$/, shapes: 'display' },
   { names: /^hotrod_greymetal_check$/, scale: 16, shapes: 'wall' },
+  { names: /^newzees(_red|_gold_glow)?$/, shapes: 'pickup' },
 ];
 
 
@@ -75,7 +76,7 @@ const half = (p, w, h) => { const W = w >> 1, H = h >> 1, o = Buffer.alloc(W * H
 // The PS2 picks the smaller version for its own resolution, which leaves these a little too sharp from the second one on.
 const calm = (p, w, h) => { const o = Buffer.alloc(p.length); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 4; c++) { let s = 0; for (let v = -1; v < 2; v++) for (let u = -1; u < 2; u++) s += p[(((y + v + h) % h) * w + (x + u + w) % w) * 4 + c] * (2 - Math.abs(u)) * (2 - Math.abs(v)); o[(y * w + x) * 4 + c] = s + 8 >> 4; } return o; };
 
-const art = { ...require('./enhance-art.js')({ mix, step, layers, random }), display: require('./enhance-hud.js')({ mix, step, layers }) };
+const art = { ...require('./enhance-art.js')({ mix, step, layers, random }), display: require('./enhance-hud.js')({ mix, step, layers }), pickup: require('./enhance-pickup.js') };
 
 module.exports = { recipes, draw, tools: { mix, step, layers, random } };
 if (require.main === module) {
