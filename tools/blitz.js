@@ -23,9 +23,9 @@ function textures(b, name) {
   const width = b.readUInt16LE(64), height = b.readUInt16LE(66), start = b.readUInt32LE(76), end = b.readUInt32LE(80), direct = type < 3; if (type === undefined || !width || !height || start < 128 || start >= b.length) return [];
   const each = width * height * [4, 3, 2, 1, 0.5][type], last = direct ? b.length : end, count = Math.floor((last - start) / each), out = []; if (!count || !direct && (end <= start || end >= b.length)) return [];
   const wide = Math.max(set, width + 63 >> 6, type > 2 ? 2 : 1), across = b.readUInt16LE(236); let palette, seen; if (!direct) {
-    const size = type === 3 ? 256 : 16, cpsm = hi >>> 19 & 15, bytes = cpsm === 0 ? 4 : 2; palette = b.subarray(end, end + size * bytes); if (palette.length < size * bytes) return [];
+    const size = type === 3 ? 256 : 16, cpsm = hi >>> 19 & 15, bytes = cpsm === 0 ? 4 : 2; stored = type === 4 ? 64 : size * bytes; palette = b.subarray(end, end + stored); if (palette.length < stored) return []; // 16 colours go up as 8x2 of 32 bits, also when each takes 16
     const memory = Buffer.alloc(8192), w = type === 3 ? 16 : 8, h = palette.length / 4 / w; for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i += 4) palette.copy(memory, at32(x, y, 1), i, i + 4);
-    const plain = Buffer.alloc(palette.length); for (let i = 0; i < size; i++) { const x = type === 3 ? i & 7 | (i >> 4 & 1) << 3 : i & 7, y = type === 3 ? i >> 5 << 1 | i >> 3 & 1 : i >> 3, a = (bytes === 4 ? at32 : at16)(x, y, 1); memory.copy(plain, i * bytes, a, a + bytes); }
+    const plain = Buffer.alloc(size * bytes); for (let i = 0; i < size; i++) { const x = type === 3 ? i & 7 | (i >> 4 & 1) << 3 : i & 7, y = type === 3 ? i >> 5 << 1 | i >> 3 & 1 : i >> 3, a = (bytes === 4 ? at32 : at16)(x, y, 1); memory.copy(plain, i * bytes, a, a + bytes); }
     seen = colours(plain, size);
   }
   for (let n = 0; n < count; n++) {

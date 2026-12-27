@@ -5,6 +5,7 @@ const fs = require('fs'), path = require('path'), { hash, uploaded, uploadedPale
 // What to draw, by the name of the texture on the disc
 const recipes = [
   { names: /^hotrod_(roadtexture|road_line|roadmarkings|roadlines|road_start|roadsideturns|roadsideturnstga)$/, base: [99, 105, 107], surface: asphalt },
+  { names: /^hotrod_sand(texture|edge)$/, base: [160, 194, 134], whole: grass }, // the pale ground beside the road, which the game tints green
 ];
 
 const mix = (a, b, t) => a + (b - a) * t, clamp = v => Math.max(0, Math.min(1, v)), step = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
@@ -25,6 +26,22 @@ function asphalt(x, y) {
   return [Math.max(0.12, light), clamp(step(0.56, 0.78, rough * 0.6 + wide * 0.4 + 0.22 * (small - 0.5)))];
 }
 
+// Short blades, lying in all directions, the later ones over the earlier. Kept near the base colour, as the game tints it. Repeats at the edges.
+let lawn; function grass(px, py) {
+  const N = 1024; if (!lawn) {
+    lawn = new Float32Array(N * N * 3); const count = 42000, tone = (x, y) => 0.86 + 0.28 * layers(x, y, 4, 81, 3);
+    for (let i = 0; i < N * N; i++) { const l = 0.42 * tone(i % N / N, Math.floor(i / N) / N); lawn[i * 3] = l * 0.9; lawn[i * 3 + 1] = l; lawn[i * 3 + 2] = l * 0.9; }
+    for (let k = 0; k < count; k++) {
+      const r = c => random(k, c, 91), x = r(0) * N, y = r(1) * N, clump = noise(x / N, y / N, 14, 95) * 9, angle = clump + (r(2) - 0.5) * 2.4, length = 26 + 40 * r(3), bend = (r(4) - 0.5) * 1.3, wide = 2.0 + 1.8 * r(5), top = tone(x / N, y / N) * (0.72 + 0.62 * r(6)) * (0.75 + 0.4 * k / count);
+      const dry = r(7) > 0.965, colour = dry ? [1.32, 1.02, 0.72] : [0.86 + 0.26 * r(8), 1.0 + 0.05 * r(9), 0.72 + 0.3 * r(10)]; let X = x, Y = y;
+      for (let s = 0; s <= length; s++) { const u = s / length, a = angle + bend * u, half = wide * (1 - u * u) + 0.4; X += Math.cos(a); Y += Math.sin(a);
+        for (let q = -Math.ceil(half); q <= half; q++) { const cover = Math.min(1, half - Math.abs(q) + 0.3); if (cover <= 0) continue; const o = ((Math.round(Y + Math.cos(a) * q) + N) % N * N + (Math.round(X - Math.sin(a) * q) + N) % N) * 3, l = top * (0.45 + 0.75 * u) * (q < 0 ? 1.07 : 0.90) * (Math.abs(q) < 0.6 ? 0.94 : 1); for (let c = 0; c < 3; c++) lawn[o + c] = mix(lawn[o + c], l * colour[c], cover); } }
+    }
+    for (let c = 0; c < 3; c++) { let sum = 0; for (let i = c; i < lawn.length; i += 3) sum += lawn[i]; const even = N * N / sum; for (let i = c; i < lawn.length; i += 3) lawn[i] = mix(1, lawn[i] * even, 0.75); } // on average the base colour
+  }
+  const o = (py % N * N + px % N) * 3; return [lawn[o], lawn[o + 1], lawn[o + 2]];
+}
+
 function draw(t, recipe) {
   const { width: w, height: h, rgba } = t, W = w * SCALE, H = h * SCALE, out = Buffer.alloc(W * H * 4), n = w * h, paint = new Float32Array(n), see = new Float32Array(n), full = 255;
   for (let i = 0; i < n; i++) { const c = [0, 1, 2].map(k => rgba[i * 4 + k] - recipe.base[k]); paint[i] = step(26, 46, Math.max(...c.map(Math.abs))); see[i] = rgba[i * 4 + 3] / full; }
@@ -32,7 +49,8 @@ function draw(t, recipe) {
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     const X = (x + 0.5) / SCALE - 0.5, Y = (y + 0.5) / SCALE - 0.5, i = Math.floor(X), j = Math.floor(Y); let p = 0, a = 0, sum = 0, near = 0, r = 0, g = 0, b = 0;
     for (const v of k) for (const u of k) { const q = wrap(j + v, h) * w + wrap(i + u, w), dx = i + u - X, dy = j + v - Y, f = Math.exp(-(dx * dx + dy * dy) * 1.1); sum += f; p += f * paint[q]; a += f * see[q]; const c = f * paint[q] + 1e-9; near += c; r += c * rgba[q * 4]; g += c * rgba[q * 4 + 1]; b += c * rgba[q * 4 + 2]; }
-    p /= sum; a /= sum; const [light, worn] = recipe.surface((x + 0.5) / W, (y + 0.5) / H), covered = step(0.40, 0.60, p) * (1 - 0.8 * worn * step(60, 120, (r + g + b) / near / 3)), grain = 0.90 + 0.22 * (light - 0.8), o = (y * W + x) * 4;
+    p /= sum; a /= sum; if (recipe.whole) { const o = (y * W + x) * 4; recipe.whole(x, y).forEach((l, z) => { out[o + z] = Math.round(Math.max(0, Math.min(255, recipe.base[z] * l))); }); out[o + 3] = Math.round(128 * (clear ? step(0.35, 0.65, a) : a)); continue; }
+    const [light, worn] = recipe.surface((x + 0.5) / W, (y + 0.5) / H), covered = step(0.40, 0.60, p) * (1 - 0.8 * worn * step(60, 120, (r + g + b) / near / 3)), grain = 0.90 + 0.22 * (light - 0.8), o = (y * W + x) * 4;
     [r, g, b].forEach((c, z) => { out[o + z] = Math.round(Math.max(0, Math.min(255, mix(recipe.base[z] * light, c / near * grain, covered)))); });
     out[o + 3] = Math.round(128 * (clear && !soft ? step(0.35, 0.65, a) : a)); // 128 is opaque on the PS2
   }
